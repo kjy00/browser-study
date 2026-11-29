@@ -128,6 +128,7 @@ class Window:
         self.tab_surface = None
         self.animation_timer = None
         self.needs_raster_and_draw = False
+        self.needs_animation_frame = True
         if sdl2.SDL_BYTEORDER == sdl2.SDL_BIG_ENDIAN:
             self.RED_MASK = 0xff000000
             self.GREEN_MASK = 0x00ff0000
@@ -158,6 +159,7 @@ class Window:
         new_tab.load(url)
         self.active_tab = new_tab
         self.tabs.append(new_tab)
+        self.set_needs_animation_frame(new_tab)
 
     def handle_down(self):
         if self.active_tab is None:
@@ -236,6 +238,10 @@ class Window:
     def set_needs_raster_and_draw(self):
         self.needs_raster_and_draw = True
 
+    def set_needs_animation_frame(self, tab):
+        if tab == self.active_tab:
+            self.needs_animation_frame = True
+
     def raster_and_draw(self):
         if not self.needs_raster_and_draw:
             return
@@ -247,12 +253,13 @@ class Window:
     def schedule_animation_frame(self):
         # 이미 기다리는 타이머가 있으면 새로 만들지 않는다. 33ms에 렌더 한 번이다.
         def callback():
+            self.animation_timer = None
+            self.needs_animation_frame = False
             active_tab = self.active_tab
             if active_tab:
-                task = Task(active_tab.render)
+                task = Task(active_tab.run_animation_frame)
                 active_tab.task_runner.schedule_task(task)
-            self.animation_timer = None
-        if not self.animation_timer:
+        if self.needs_animation_frame and not self.animation_timer:
             self.animation_timer = threading.Timer(REFRESH_RATE_SEC, callback)
             self.animation_timer.start()
 
@@ -365,6 +372,7 @@ class Tab:
 
     def set_needs_render(self):
         self.needs_render = True
+        self.window.set_needs_animation_frame(self)
 
     def click(self, x, y):
         self.render()
@@ -471,6 +479,12 @@ class Tab:
     def allowed_request(self, url):
         return self.allowed_origins == None or \
             url.origin() in self.allowed_origins
+
+    def run_animation_frame(self):
+        # 이 프레임에 예약된 콜백을 레이아웃보다 먼저 실행한다.
+        if self.js:
+            self.js.interp.evaljs("__runRAFHandlers()")
+        self.render()
 
     def render(self):
         if not self.needs_render:

@@ -20,6 +20,7 @@ class JSContext:
         self.interp.export_function("innerHTML_set", self.innerHTML_set)
         self.interp.export_function("XMLHttpRequest_send", self.XMLHttpRequest_send)
         self.interp.export_function("setTimeout", self.setTimeout)
+        self.interp.export_function("requestAnimationFrame", self.requestAnimationFrame)
         self.interp.evaljs(RUNTIME_JS)
     def run(self, script, code):
         try:
@@ -58,6 +59,8 @@ class JSContext:
     def dispatch_settimeout(self, handle):
         if self.discarded: return
         self.interp.evaljs(SETTIMEOUT_JS, handle=handle)
+    def requestAnimationFrame(self):
+        self.tab.window.set_needs_animation_frame(self.tab)
     def setTimeout(self, handle, time):
         # 타이머 스레드는 자바스크립트를 직접 실행하지 않고, 태스크만 넣는다.
         from browser import Task

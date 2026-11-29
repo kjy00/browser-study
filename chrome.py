@@ -114,6 +114,7 @@ class Chrome:
             for i, tab in enumerate(self.window.tabs):
                 if self.tab_rect(i).contains(x, y):
                     self.window.active_tab = tab
+                    self.window.set_needs_animation_frame(tab)
                     break
 
     def keypress(self, char):
