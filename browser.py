@@ -2,6 +2,7 @@ import ctypes
 import math
 import sys
 import threading
+import time
 import urllib.parse
 from JSContext import JSContext
 import sdl2
@@ -23,6 +24,42 @@ from draw import DrawRect
 from url import URL
 
 DEFAULT_STYLE_SHEET = CSSParser(open("browser.css").read()).parse()
+
+class MeasureTime:
+    # chrome://tracing 이 읽는 형식으로, 각 작업의 시작과 끝을 기록한다.
+    def __init__(self):
+        self.file = open("browser.trace", "w")
+        self.file.write('{"traceEvents": [')
+        ts = time.time() * 1000000
+        self.file.write(
+            '{ "name": "process_name",' +
+            '"ph": "M",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "cat": "__metadata",' +
+            '"args": {"name": "Browser"}}')
+        self.file.flush()
+
+    def time(self, name):
+        ts = time.time() * 1000000
+        self.file.write(
+            ', { "ph": "B", "cat": "_",' +
+            '"name": "' + name + '",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "tid": 1}')
+        self.file.flush()
+
+    def stop(self, name):
+        ts = time.time() * 1000000
+        self.file.write(
+            ', { "ph": "E", "cat": "_",' +
+            '"name": "' + name + '",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "tid": 1}')
+        self.file.flush()
+
+    def finish(self):
+        self.file.write(']}')
+        self.file.close()
 # 화면을 다시 그리는 간격. 초당 약 30프레임이다.
 REFRESH_RATE_SEC = .033
 
@@ -67,6 +104,7 @@ class Browser:
     def __init__(self):
         self.windows = []
         self.windows_by_id = {}
+        self.measure = MeasureTime()
 
     def new_window(self, url: URL):
         window = Window(self)
@@ -84,10 +122,12 @@ class Browser:
         self.windows_by_id.pop(window.window_id, None)
         sdl2.SDL_DestroyWindow(window.sdl_window)
         if not self.windows:
+            self.measure.finish()
             sdl2.SDL_Quit()
             sys.exit()
 
     def handle_quit(self):
+        self.measure.finish()
         for window in list(self.windows):
             sdl2.SDL_DestroyWindow(window.sdl_window)
         self.windows.clear()
@@ -245,10 +285,14 @@ class Window:
     def raster_and_draw(self):
         if not self.needs_raster_and_draw:
             return
-        self.raster_chrome()
-        self.raster_tab()
-        self.draw()
-        self.needs_raster_and_draw = False
+        self.browser.measure.time('raster_and_draw')
+        try:
+            self.raster_chrome()
+            self.raster_tab()
+            self.draw()
+            self.needs_raster_and_draw = False
+        finally:
+            self.browser.measure.stop('raster_and_draw')
 
     def schedule_animation_frame(self):
         # 이미 기다리는 타이머가 있으면 새로 만들지 않는다. 33ms에 렌더 한 번이다.
@@ -483,19 +527,23 @@ class Tab:
     def run_animation_frame(self):
         # 이 프레임에 예약된 콜백을 레이아웃보다 먼저 실행한다.
         if self.js:
-            self.js.interp.evaljs("__runRAFHandlers()")
+            self.js.evaluate("evaljs", "__runRAFHandlers()")
         self.render()
 
     def render(self):
         if not self.needs_render:
             return
-        style(self.nodes, (sorted(self.rules, key=cascade_priority))) #각 노드에 스타일을 적용한다.
-        self.document = DocumentLayout(self.nodes, width=self.width) #레이아웃 트리(x, y, width, height)를 만든다.
-        self.document.layout()
-        self.display_list = []
-        paint_tree(self.document, self.display_list)
-        self.needs_render = False
-        self.window.set_needs_raster_and_draw()
+        self.window.browser.measure.time('render')
+        try:
+            style(self.nodes, (sorted(self.rules, key=cascade_priority))) #각 노드에 스타일을 적용한다.
+            self.document = DocumentLayout(self.nodes, width=self.width) #레이아웃 트리(x, y, width, height)를 만든다.
+            self.document.layout()
+            self.display_list = []
+            paint_tree(self.document, self.display_list)
+            self.needs_render = False
+            self.window.set_needs_raster_and_draw()
+        finally:
+            self.window.browser.measure.stop('render')
 
     def raster(self, canvas):
         for cmd in self.display_list:

@@ -21,10 +21,16 @@ class JSContext:
         self.interp.export_function("XMLHttpRequest_send", self.XMLHttpRequest_send)
         self.interp.export_function("setTimeout", self.setTimeout)
         self.interp.export_function("requestAnimationFrame", self.requestAnimationFrame)
-        self.interp.evaljs(RUNTIME_JS)
+        self.evaluate("evaljs", RUNTIME_JS)
+    def evaluate(self, name, code, **kwargs):
+        self.tab.window.browser.measure.time(name)
+        try:
+            return self.interp.evaljs(code, **kwargs)
+        finally:
+            self.tab.window.browser.measure.stop(name)
     def run(self, script, code):
         try:
-            return self.interp.evaljs(code)
+            return self.evaluate("evaljs", code)
         except dukpy.JSRuntimeError as e:
             print("Script", script, "crashed", e)
     def querySelectorAll(self, selector_text):
@@ -45,8 +51,8 @@ class JSContext:
         return attr if attr else ""
     def dispatch_event(self, type, elt):
         handle = self.node_to_handle.get(elt, -1)
-        do_default = self.interp.evaljs(
-            EVENT_DISPATCH_JS, type=type, handle=handle)
+        do_default = self.evaluate(
+            "evaljs", EVENT_DISPATCH_JS, type=type, handle=handle)
         return not do_default
     def innerHTML_set(self, handle, s):
         doc = HTMLParser("<html><body>" + s + "</body></html>").parse()
@@ -58,7 +64,7 @@ class JSContext:
         self.tab.set_needs_render()
     def dispatch_settimeout(self, handle):
         if self.discarded: return
-        self.interp.evaljs(SETTIMEOUT_JS, handle=handle)
+        self.evaluate("evaljs", SETTIMEOUT_JS, handle=handle)
     def requestAnimationFrame(self):
         self.tab.window.set_needs_animation_frame(self.tab)
     def setTimeout(self, handle, time):
@@ -70,7 +76,7 @@ class JSContext:
         threading.Timer(time / 1000.0, run_callback).start()
     def dispatch_xhr_onload(self, out, handle):
         if self.discarded: return
-        self.interp.evaljs(XHR_ONLOAD_JS, out=out, handle=handle)
+        self.evaluate("evaljs", XHR_ONLOAD_JS, out=out, handle=handle)
     def XMLHttpRequest_send(self, method, url, body, isasync, handle):
         full_url = self.tab.url.resolve(url)
         if not self.tab.allowed_request(full_url):
