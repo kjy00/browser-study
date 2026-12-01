@@ -93,8 +93,8 @@ class Chrome:
                 address_rect.left() + self.padding + w, address_rect.top(),
                 address_rect.left() + self.padding + w, address_rect.bottom(),
                 "red", 1))
-        elif self.window.active_tab is not None:
-            url = str(self.window.active_tab.url)
+        elif self.window.active_tab_url is not None:
+            url = str(self.window.active_tab_url)
             cmds.append(DrawText(
                 address_rect.left() + self.padding,
                 address_rect.top(),
@@ -104,17 +104,17 @@ class Chrome:
     def click(self, x, y):
         self.focus = None
         if self.newtab_rect.contains(x, y):
-            self.window.new_tab(URL(NEW_TAB_URL))
+            self.window.new_tab_internal(URL(NEW_TAB_URL))
         elif self.back_rect.contains(x, y):
-            self.window.active_tab.go_back()
+            self.window.schedule_go_back()
         elif self.address_rect.contains(x, y):
             self.focus = "address bar"
             self.address_bar = ""
         else:
             for i, tab in enumerate(self.window.tabs):
                 if self.tab_rect(i).contains(x, y):
-                    self.window.active_tab = tab
-                    self.window.set_needs_animation_frame(tab)
+                    self.window.set_active_tab(tab)
+                    self.window.schedule_render(tab)
                     break
 
     def keypress(self, char):
@@ -129,7 +129,7 @@ class Chrome:
 
     def enter(self):
         if self.focus == "address bar":
-            self.window.active_tab.load(URL(self.address_bar))
+            self.window.schedule_load(URL(self.address_bar))
             self.focus = None
             self.window.focus = None
             return True
