@@ -29,6 +29,7 @@ class MeasureTime:
     # chrome://tracing 이 읽는 형식으로, 각 작업의 시작과 끝을 기록한다.
     def __init__(self):
         self.lock = threading.Lock()
+        self.thread_names = {}
         self.file = open("browser.trace", "w")
         self.file.write('{"traceEvents": [')
         ts = time.time() * 1000000
@@ -40,30 +41,53 @@ class MeasureTime:
             '"args": {"name": "Browser"}}')
         self.file.flush()
 
-    def time(self, name):
+    def _remember_thread(self, thread):
+        if thread.ident is not None:
+            self.thread_names[thread.ident] = thread.name
+
+    def remember_threads(self):
+        # 창을 닫으면 메인 스레드가 끝나므로, 이름을 그때 남겨 둔다.
         self.lock.acquire(blocking=True)
+        for thread in threading.enumerate():
+            self._remember_thread(thread)
+        self.lock.release()
+
+    def time(self, name):
         ts = time.time() * 1000000
+        tid = threading.get_ident()
+        self.lock.acquire(blocking=True)
+        self._remember_thread(threading.current_thread())
         self.file.write(
             ', { "ph": "B", "cat": "_",' +
             '"name": "' + name + '",' +
             '"ts": ' + str(ts) + ',' +
-            '"pid": 1, "tid": 1}')
+            '"pid": 1, "tid": ' + str(tid) + '}')
         self.file.flush()
         self.lock.release()
 
     def stop(self, name):
-        self.lock.acquire(blocking=True)
         ts = time.time() * 1000000
+        tid = threading.get_ident()
+        self.lock.acquire(blocking=True)
+        self._remember_thread(threading.current_thread())
         self.file.write(
             ', { "ph": "E", "cat": "_",' +
             '"name": "' + name + '",' +
             '"ts": ' + str(ts) + ',' +
-            '"pid": 1, "tid": 1}')
+            '"pid": 1, "tid": ' + str(tid) + '}')
         self.file.flush()
         self.lock.release()
 
     def finish(self):
         self.lock.acquire(blocking=True)
+        for thread in threading.enumerate():
+            self._remember_thread(thread)
+        for tid, name in self.thread_names.items():
+            safe = name.replace("\\", "\\\\").replace('"', '\\"')
+            self.file.write(
+                ', { "ph": "M", "name": "thread_name",' +
+                '"pid": 1, "tid": ' + str(tid) + ',' +
+                '"args": { "name": "' + safe + '"}}')
         self.file.write(']}')
         self.file.close()
         self.lock.release()
@@ -150,6 +174,7 @@ class Browser:
         self.measure = MeasureTime()
 
     def quit_tabs(self, windows):
+        self.measure.remember_threads()
         tabs = [tab for window in windows for tab in window.tabs]
         for tab in tabs:
             tab.task_runner.set_needs_quit()
@@ -266,6 +291,10 @@ class Window:
         self.schedule_load(url)
 
     def set_active_tab(self, tab):
+        # 다른 탭으로 바꾸면 브라우저 스레드는 그 탭의 스크롤을 아직 모른다.
+        # 0은 자리표시이고, 탭이 자기 스크롤을 커밋하게 표시해 둔다.
+        if tab != self.active_tab:
+            tab.scroll_changed_in_tab = True
         self.active_tab = tab
         self.active_tab_scroll = 0
         self.active_tab_url = None
@@ -290,34 +319,41 @@ class Window:
         tab.task_runner.clear_pending_tasks()
         tab.task_runner.schedule_task(Task(tab.load, url, payload))
 
+    def clamp_scroll(self, scroll):
+        # 문서 높이에서 지금 보이는 탭 영역 높이를 뺀 값이 최대 스크롤이다.
+        height = self.active_tab_height
+        maxscroll = height - self.tab_height
+        return max(0, min(scroll, maxscroll))
+
+    def _scroll_by(self, step):
+        if not self.active_tab_height:
+            return False
+        self.active_tab_scroll = self.clamp_scroll(
+            self.active_tab_scroll + step)
+        self.set_needs_raster_and_draw()
+        self.needs_animation_frame = True
+        return True
+
     def handle_down(self):
+        # 스크롤은 메인 스레드를 기다리지 않는다. 느린 스크립트 중에도 화면이 움직인다.
         self.lock.acquire(blocking=True)
-        if self.active_tab is not None:
-            self.active_tab.task_runner.schedule_task(
-                Task(self.active_tab.scroll_down))
+        self._scroll_by(SCROLL_STEP)
         self.lock.release()
 
     def handle_up(self):
         self.lock.acquire(blocking=True)
-        if self.active_tab is not None:
-            self.active_tab.task_runner.schedule_task(
-                Task(self.active_tab.scroll_up))
+        self._scroll_by(-SCROLL_STEP)
         self.lock.release()
 
     def handle_mouse_wheel(self, event):
         self.lock.acquire(blocking=True)
-        if self.active_tab is None:
-            self.lock.release()
-            return
         delta = event.y
         if delta == 0 and hasattr(event, "preciseY"):
             delta = event.preciseY
         if delta > 0:
-            self.active_tab.task_runner.schedule_task(
-                Task(self.active_tab.scroll_up))
+            self._scroll_by(-SCROLL_STEP)
         elif delta < 0:
-            self.active_tab.task_runner.schedule_task(
-                Task(self.active_tab.scroll_down))
+            self._scroll_by(SCROLL_STEP)
         self.lock.release()
 
     def handle_click(self, e):
@@ -398,19 +434,13 @@ class Window:
         self.lock.acquire(blocking=True)
         if tab == self.active_tab:
             self.active_tab_url = data.url
-            self.active_tab_scroll = data.scroll
+            if data.scroll is not None:
+                self.active_tab_scroll = data.scroll
             self.active_tab_height = data.height
             self.active_tab_title = data.title
             if data.display_list:
                 self.active_tab_display_list = data.display_list
             self.animation_timer = None
-            self.set_needs_raster_and_draw()
-        self.lock.release()
-
-    def commit_scroll(self, tab, scroll):
-        self.lock.acquire(blocking=True)
-        if tab == self.active_tab:
-            self.active_tab_scroll = scroll
             self.set_needs_raster_and_draw()
         self.lock.release()
 
@@ -434,10 +464,11 @@ class Window:
         def callback():
             self.lock.acquire(blocking=True)
             active_tab = self.active_tab
+            scroll = self.active_tab_scroll
             self.needs_animation_frame = False
             self.lock.release()
             if active_tab:
-                task = Task(active_tab.run_animation_frame)
+                task = Task(active_tab.run_animation_frame, scroll)
                 active_tab.task_runner.schedule_task(task)
         self.lock.acquire(blocking=True)
         if self.needs_animation_frame and not self.animation_timer:
@@ -538,6 +569,7 @@ class Tab:
         self.nodes = None
         self.document = None
         self.scroll = 0
+        self.scroll_changed_in_tab = False
         self.display_list = []
         self.url = None
         self.history = []
@@ -558,13 +590,10 @@ class Tab:
     def max_scroll(self):
         return max(0, self.doc_height - self.tab_height)
 
-    def scroll_down(self):
-        self.scroll = min(self.scroll + SCROLL_STEP, self.max_scroll)
-        self.window.commit_scroll(self, self.scroll)
-
-    def scroll_up(self):
-        self.scroll = max(0, self.scroll - SCROLL_STEP)
-        self.window.commit_scroll(self, self.scroll)
+    def clamp_scroll(self, scroll):
+        height = math.ceil(self.document.height + 2 * VSTEP)
+        maxscroll = height - self.tab_height
+        return max(0, min(scroll, maxscroll))
 
     def resize(self, width: int, tab_height: int):
         self.width = width
@@ -620,6 +649,8 @@ class Tab:
             self.load(back)
 
     def load(self, url: URL, payload=None):
+        self.scroll = 0
+        self.scroll_changed_in_tab = True
         self.task_runner.clear_pending_tasks()
         headers, body = url.request(self.url, payload)
         self.url = url
@@ -679,25 +710,30 @@ class Tab:
         for style_node in style_nodes:
             css = "".join( child.text for child in style_node.children if isinstance(child, Text))
             self.rules.extend(CSSParser(css).parse())
-        self.scroll = 0
         self.set_needs_render()
 
     def allowed_request(self, url):
         return self.allowed_origins == None or \
             url.origin() in self.allowed_origins
 
-    def run_animation_frame(self):
-        # 콜백과 레이아웃은 메인 스레드에서 하고, 픽셀은 commit으로 넘긴다.
+    def run_animation_frame(self, scroll):
+        # 브라우저 스레드의 스크롤을 받되, 이 탭이 이미 스크롤을 바꿨으면 유지한다.
+        if not self.scroll_changed_in_tab:
+            self.scroll = scroll
         if self.js:
             self.js.evaluate("evaljs", "__runRAFHandlers()")
         self.render()
         if self.document is None:
             return
         document_height = math.ceil(self.document.height + 2 * VSTEP)
+        commit_scroll = None
+        if self.scroll_changed_in_tab:
+            commit_scroll = self.scroll
         commit_data = CommitData(
-            self.url, self.scroll, document_height, self.display_list, self.title)
+            self.url, commit_scroll, document_height, self.display_list, self.title)
         self.display_list = None
         self.window.commit(self, commit_data)
+        self.scroll_changed_in_tab = False
 
     def render(self):
         if not self.needs_render:
@@ -710,6 +746,10 @@ class Tab:
             self.display_list = []
             paint_tree(self.document, self.display_list)
             self.needs_render = False
+            clamped_scroll = self.clamp_scroll(self.scroll)
+            if clamped_scroll != self.scroll:
+                self.scroll_changed_in_tab = True
+            self.scroll = clamped_scroll
         finally:
             self.window.browser.measure.stop('render')
 
