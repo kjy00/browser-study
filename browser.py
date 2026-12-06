@@ -1,6 +1,8 @@
 import ctypes
 import math
 import sys
+import threading
+import time
 import urllib.parse
 from JSContext import JSContext
 import sdl2
@@ -23,11 +25,161 @@ from url import URL
 
 DEFAULT_STYLE_SHEET = CSSParser(open("browser.css").read()).parse()
 
+class MeasureTime:
+    # chrome://tracing 이 읽는 형식으로, 각 작업의 시작과 끝을 기록한다.
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.thread_names = {}
+        self.file = open("browser.trace", "w")
+        self.file.write('{"traceEvents": [')
+        ts = time.time() * 1000000
+        self.file.write(
+            '{ "name": "process_name",' +
+            '"ph": "M",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "cat": "__metadata",' +
+            '"args": {"name": "Browser"}}')
+        self.file.flush()
+
+    def _remember_thread(self, thread):
+        if thread.ident is not None:
+            self.thread_names[thread.ident] = thread.name
+
+    def remember_threads(self):
+        # 창을 닫으면 메인 스레드가 끝나므로, 이름을 그때 남겨 둔다.
+        self.lock.acquire(blocking=True)
+        for thread in threading.enumerate():
+            self._remember_thread(thread)
+        self.lock.release()
+
+    def time(self, name):
+        ts = time.time() * 1000000
+        tid = threading.get_ident()
+        self.lock.acquire(blocking=True)
+        self._remember_thread(threading.current_thread())
+        self.file.write(
+            ', { "ph": "B", "cat": "_",' +
+            '"name": "' + name + '",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "tid": ' + str(tid) + '}')
+        self.file.flush()
+        self.lock.release()
+
+    def stop(self, name):
+        ts = time.time() * 1000000
+        tid = threading.get_ident()
+        self.lock.acquire(blocking=True)
+        self._remember_thread(threading.current_thread())
+        self.file.write(
+            ', { "ph": "E", "cat": "_",' +
+            '"name": "' + name + '",' +
+            '"ts": ' + str(ts) + ',' +
+            '"pid": 1, "tid": ' + str(tid) + '}')
+        self.file.flush()
+        self.lock.release()
+
+    def finish(self):
+        self.lock.acquire(blocking=True)
+        for thread in threading.enumerate():
+            self._remember_thread(thread)
+        for tid, name in self.thread_names.items():
+            safe = name.replace("\\", "\\\\").replace('"', '\\"')
+            self.file.write(
+                ', { "ph": "M", "name": "thread_name",' +
+                '"pid": 1, "tid": ' + str(tid) + ',' +
+                '"args": { "name": "' + safe + '"}}')
+        self.file.write(']}')
+        self.file.close()
+        self.lock.release()
+# 화면을 다시 그리는 간격. 초당 약 30프레임이다.
+REFRESH_RATE_SEC = .033
+
+class Task:
+    # 나중에 실행할 함수와 인자. 지금 당장 부르지 않는다.
+    def __init__(self, task_code, *args):
+        self.task_code = task_code
+        self.args = args
+
+    def run(self):
+        self.task_code(*self.args)
+        self.task_code = None
+        self.args = None
+
+
+class TaskRunner:
+    # 탭마다 하나씩. 이 스레드가 스크립트, 로딩, 레이아웃을 실행한다.
+    def __init__(self, tab):
+        self.tab = tab
+        self.tasks = []
+        self.needs_quit = False
+        # 브라우저 스레드와 이 스레드가 이 리스트를 동시에 건드리지 않게 한다.
+        self.condition = threading.Condition()
+        self.main_thread = threading.Thread(target=self.run, name="Main thread")
+
+    def start_thread(self):
+        self.main_thread.start()
+
+    def schedule_task(self, task):
+        self.condition.acquire(blocking=True)
+        self.tasks.append(task)
+        self.condition.notify_all()
+        self.condition.release()
+
+    def clear_pending_tasks(self):
+        self.condition.acquire(blocking=True)
+        self.tasks.clear()
+        self.condition.release()
+
+    def set_needs_quit(self):
+        self.condition.acquire(blocking=True)
+        self.needs_quit = True
+        self.condition.notify_all()
+        self.condition.release()
+
+    def run(self):
+        while True:
+            self.condition.acquire(blocking=True)
+            needs_quit = self.needs_quit
+            self.condition.release()
+            if needs_quit:
+                return
+            task = None
+            self.condition.acquire(blocking=True)
+            if len(self.tasks) > 0:
+                task = self.tasks.pop(0)
+            self.condition.release()
+            if task:
+                task.run()
+            self.condition.acquire(blocking=True)
+            if len(self.tasks) == 0 and not self.needs_quit:
+                self.condition.wait()
+            self.condition.release()
+
+class CommitData:
+    # 메인 스레드가 브라우저 스레드에 넘기는 화면 정보. 넘긴 뒤에는 메인 스레드가 고치지 않는다.
+    def __init__(self, url, scroll, height, display_list, title):
+        self.url = url
+        self.scroll = scroll
+        self.height = height
+        self.display_list = display_list
+        self.title = title
+
+
 class Browser:
     #프로세스 전체. 창 목록과 SDL 이벤트만 가진다.
     def __init__(self):
+        threading.current_thread().name = "Browser thread"
         self.windows = []
         self.windows_by_id = {}
+        self.measure = MeasureTime()
+
+    def quit_tabs(self, windows):
+        self.measure.remember_threads()
+        tabs = [tab for window in windows for tab in window.tabs]
+        for tab in tabs:
+            tab.task_runner.set_needs_quit()
+        for tab in tabs:
+            tab.task_runner.main_thread.join(timeout=1.0)
 
     def new_window(self, url: URL):
         window = Window(self)
@@ -44,11 +196,15 @@ class Browser:
         self.windows.remove(window)
         self.windows_by_id.pop(window.window_id, None)
         sdl2.SDL_DestroyWindow(window.sdl_window)
+        self.quit_tabs([window])
         if not self.windows:
+            self.measure.finish()
             sdl2.SDL_Quit()
             sys.exit()
 
     def handle_quit(self):
+        self.quit_tabs(list(self.windows))
+        self.measure.finish()
         for window in list(self.windows):
             sdl2.SDL_DestroyWindow(window.sdl_window)
         self.windows.clear()
@@ -87,6 +243,15 @@ class Window:
         self.chrome_surface = skia.Surface(
             self.width, math.ceil(self.chrome.bottom))
         self.tab_surface = None
+        self.lock = threading.RLock()
+        self.animation_timer = None
+        self.needs_raster_and_draw = False
+        self.needs_animation_frame = True
+        self.active_tab_url = None
+        self.active_tab_scroll = 0
+        self.active_tab_height = 0
+        self.active_tab_display_list = None
+        self.active_tab_title = ""
         if sdl2.SDL_BYTEORDER == sdl2.SDL_BIG_ENDIAN:
             self.RED_MASK = 0xff000000
             self.GREEN_MASK = 0x00ff0000
@@ -113,91 +278,136 @@ class Window:
         self.browser.new_window(URL(NEW_TAB_URL))
 
     def new_tab(self, url: URL):
-        new_tab = Tab(self.width, self.tab_height)
-        new_tab.load(url)
-        self.active_tab = new_tab
+        self.lock.acquire(blocking=True)
+        try:
+            self.new_tab_internal(url)
+        finally:
+            self.lock.release()
+
+    def new_tab_internal(self, url: URL):
+        new_tab = Tab(self, self.width, self.tab_height)
         self.tabs.append(new_tab)
-        self.raster_chrome()
-        self.raster_tab()
-        self.draw()
+        self.set_active_tab(new_tab)
+        self.schedule_load(url)
+
+    def set_active_tab(self, tab):
+        # 다른 탭으로 바꾸면 브라우저 스레드는 그 탭의 스크롤을 아직 모른다.
+        # 0은 자리표시이고, 탭이 자기 스크롤을 커밋하게 표시해 둔다.
+        if tab != self.active_tab:
+            tab.scroll_changed_in_tab = True
+        self.active_tab = tab
+        self.active_tab_scroll = 0
+        self.active_tab_url = None
+        self.active_tab_height = 0
+        self.active_tab_display_list = None
+        self.active_tab_title = ""
+        self.needs_animation_frame = True
+        self.animation_timer = None
+
+    def schedule_go_back(self):
+        tab = self.active_tab
+        if tab is not None:
+            tab.task_runner.schedule_task(Task(tab.go_back))
+
+    def schedule_render(self, tab):
+        tab.task_runner.schedule_task(Task(tab.set_needs_render))
+
+    def schedule_load(self, url, payload=None):
+        tab = self.active_tab
+        if tab is None:
+            return
+        tab.task_runner.clear_pending_tasks()
+        tab.task_runner.schedule_task(Task(tab.load, url, payload))
+
+    def clamp_scroll(self, scroll):
+        # 문서 높이에서 지금 보이는 탭 영역 높이를 뺀 값이 최대 스크롤이다.
+        height = self.active_tab_height
+        maxscroll = height - self.tab_height
+        return max(0, min(scroll, maxscroll))
+
+    def _scroll_by(self, step):
+        if not self.active_tab_height:
+            return False
+        self.active_tab_scroll = self.clamp_scroll(
+            self.active_tab_scroll + step)
+        self.set_needs_raster_and_draw()
+        self.needs_animation_frame = True
+        return True
 
     def handle_down(self):
-        if self.active_tab is None:
-            return
-        self.active_tab.scroll_down()
-        self.draw()
+        # 스크롤은 메인 스레드를 기다리지 않는다. 느린 스크립트 중에도 화면이 움직인다.
+        self.lock.acquire(blocking=True)
+        self._scroll_by(SCROLL_STEP)
+        self.lock.release()
 
     def handle_up(self):
-        if self.active_tab is None:
-            return
-        self.active_tab.scroll_up()
-        self.draw()
+        self.lock.acquire(blocking=True)
+        self._scroll_by(-SCROLL_STEP)
+        self.lock.release()
 
     def handle_mouse_wheel(self, event):
-        if self.active_tab is None:
-            return
+        self.lock.acquire(blocking=True)
         delta = event.y
         if delta == 0 and hasattr(event, "preciseY"):
             delta = event.preciseY
         if delta > 0:
-            self.active_tab.scroll_up()
+            self._scroll_by(-SCROLL_STEP)
         elif delta < 0:
-            self.active_tab.scroll_down()
-        else:
-            return
-        self.draw()
+            self._scroll_by(SCROLL_STEP)
+        self.lock.release()
 
     def handle_click(self, e):
+        self.lock.acquire(blocking=True)
         if self.active_tab is None:
+            self.lock.release()
             return
         if e.y < self.chrome.bottom:
             self.focus = None
             self.chrome.click(e.x, e.y)
-            self.raster_chrome()
-            self.raster_tab()
+            self.set_needs_raster_and_draw()
         else:
             if self.focus != "content":
                 self.focus = "content"
                 self.chrome.blur()
-                self.raster_chrome()
-            url = self.active_tab.url
+                self.set_needs_raster_and_draw()
             tab_y = e.y - self.chrome.bottom
-            self.active_tab.click(e.x, tab_y)
-            if self.active_tab.url != url:
-                self.raster_chrome()
-            self.raster_tab()
-        self.draw()
+            task = Task(self.active_tab.click, e.x, tab_y)
+            self.active_tab.task_runner.schedule_task(task)
+        self.lock.release()
 
     def handle_key(self, char):
         if len(char) == 0: return
         if not (0x20 <= ord(char) < 0x7f): return
+        self.lock.acquire(blocking=True)
         if self.chrome.keypress(char):
-            self.raster_chrome()
-            self.draw()
+            self.set_needs_raster_and_draw()
         elif self.focus == "content" and self.active_tab is not None:
-            self.active_tab.keypress(char)
-            self.raster_tab()
-            self.draw()
+            task = Task(self.active_tab.keypress, char)
+            self.active_tab.task_runner.schedule_task(task)
+        self.lock.release()
 
     def handle_enter(self):
-        if self.chrome.focus:
-            self.chrome.enter()
-            self.raster_tab()
-            self.raster_chrome()
-            self.draw()
+        self.lock.acquire(blocking=True)
+        if self.chrome.enter():
+            self.set_needs_raster_and_draw()
+        self.lock.release()
 
     def handle_backspace(self):
+        self.lock.acquire(blocking=True)
         if self.chrome.focus == "address bar":
             self.chrome.delete()
-            self.raster_chrome()
-            self.draw()
+            self.set_needs_raster_and_draw()
+        self.lock.release()
 
     def handle_resize(self, width, height):
+        self.lock.acquire(blocking=True)
         width = int(width)
         height = int(height)
         if width <= 1 or height <= self.chrome.bottom:
+            self.lock.release()
             return
         if width == self.width and height == self.height:
+            self.lock.release()
             return
         self.width = width
         self.height = height
@@ -205,25 +415,80 @@ class Window:
         self.chrome_surface = skia.Surface(
             self.width, math.ceil(self.chrome.bottom))
         for tab in self.tabs:
-            tab.resize(self.width, self.tab_height)
-        self.raster_chrome()
-        self.raster_tab()
-        self.draw()
+            tab.task_runner.schedule_task(
+                Task(tab.resize, self.width, self.tab_height))
+        self.set_needs_raster_and_draw()
+        self.lock.release()
+
+    def set_needs_raster_and_draw(self):
+        self.needs_raster_and_draw = True
+
+    def set_needs_animation_frame(self, tab):
+        self.lock.acquire(blocking=True)
+        if tab == self.active_tab:
+            self.needs_animation_frame = True
+        self.lock.release()
+
+    def commit(self, tab, data):
+        # 메인 스레드가 레이아웃 결과를 넘긴다. 보이는 탭의 결과만 화면에 쓴다.
+        self.lock.acquire(blocking=True)
+        if tab == self.active_tab:
+            self.active_tab_url = data.url
+            if data.scroll is not None:
+                self.active_tab_scroll = data.scroll
+            self.active_tab_height = data.height
+            self.active_tab_title = data.title
+            if data.display_list:
+                self.active_tab_display_list = data.display_list
+            self.animation_timer = None
+            self.set_needs_raster_and_draw()
+        self.lock.release()
+
+    def raster_and_draw(self):
+        self.lock.acquire(blocking=True)
+        if not self.needs_raster_and_draw:
+            self.lock.release()
+            return
+        self.browser.measure.time('raster_and_draw')
+        try:
+            self.raster_chrome()
+            self.raster_tab()
+            self.draw()
+            self.needs_raster_and_draw = False
+        finally:
+            self.browser.measure.stop('raster_and_draw')
+            self.lock.release()
+
+    def schedule_animation_frame(self):
+        # 래스터가 끝나 타이머가 비기 전에는 다음 프레임을 넣지 않는다.
+        def callback():
+            self.lock.acquire(blocking=True)
+            active_tab = self.active_tab
+            scroll = self.active_tab_scroll
+            self.needs_animation_frame = False
+            self.lock.release()
+            if active_tab:
+                task = Task(active_tab.run_animation_frame, scroll)
+                active_tab.task_runner.schedule_task(task)
+        self.lock.acquire(blocking=True)
+        if self.needs_animation_frame and not self.animation_timer:
+            self.animation_timer = threading.Timer(REFRESH_RATE_SEC, callback)
+            self.animation_timer.start()
+        self.lock.release()
 
     def raster_tab(self):
-        # 페이지가 바뀔 때만 탭 표면을 다시 그린다. 스크롤은 이 표면을 옮기기만 한다.
-        tab = self.active_tab
-        if tab is None or tab.document is None:
+        # 브라우저 스레드가 가진 디스플레이 리스트만 그린다.
+        if not self.active_tab_display_list:
             return
-        tab_height = math.ceil(tab.document.height + 2 * VSTEP)
-        tab_height = max(tab_height, 1)
+        tab_height = max(math.ceil(self.active_tab_height), 1)
         if not self.tab_surface \
                 or tab_height != self.tab_surface.height() \
                 or self.width != self.tab_surface.width():
             self.tab_surface = skia.Surface(self.width, tab_height)
         canvas = self.tab_surface.getCanvas()
         canvas.clear(skia.ColorWHITE)
-        tab.raster(canvas)
+        for cmd in self.active_tab_display_list:
+            cmd.execute(canvas)
 
     def raster_chrome(self):
         canvas = self.chrome_surface.getCanvas()
@@ -232,12 +497,19 @@ class Window:
             cmd.execute(canvas)
 
     def draw(self):
+        self.lock.acquire(blocking=True)
+        try:
+            self._draw_locked()
+        finally:
+            self.lock.release()
+
+    def _draw_locked(self):
         self.composite()
-        if self.active_tab is None or self.tab_surface is None:
+        if self.tab_surface is None:
             return
-        if self.active_tab.title:
+        if self.active_tab_title:
             sdl2.SDL_SetWindowTitle(
-                self.sdl_window, self.active_tab.title.encode("utf8"))
+                self.sdl_window, self.active_tab_title.encode("utf8"))
 
         skia_image = self.root_surface.makeImageSnapshot()
         skia_bytes = skia_image.tobytes()
@@ -255,42 +527,62 @@ class Window:
 
     def composite(self):
         # 탭 표면과 크롬 표면을 루트 표면에 합친다. 스크롤은 탭 표면을 옮기기만 한다.
-        if self.active_tab is None or self.tab_surface is None:
+        if self.tab_surface is None:
             return
         canvas = self.root_surface.getCanvas()
         canvas.clear(skia.ColorWHITE)
         tab_rect = skia.Rect.MakeLTRB(
             0, self.chrome.bottom, self.width, self.height)
-        tab_offset = self.chrome.bottom - self.active_tab.scroll
+        tab_offset = self.chrome.bottom - self.active_tab_scroll
         canvas.save()
         canvas.clipRect(tab_rect)
         canvas.translate(0, tab_offset)
         self.tab_surface.draw(canvas, 0, 0)
         canvas.restore()
-        self.active_tab.paint_scrollbar(canvas, self.chrome.bottom)
+        self.paint_scrollbar(canvas, self.chrome.bottom)
         chrome_rect = skia.Rect.MakeLTRB(0, 0, self.width, self.chrome.bottom)
         canvas.save()
         canvas.clipRect(chrome_rect)
         self.chrome_surface.draw(canvas, 0, 0)
         canvas.restore()
 
+    def paint_scrollbar(self, canvas, offset):
+        if not self.active_tab_display_list:
+            return
+        max_scroll = max(0, self.active_tab_height - self.tab_height)
+        if max_scroll == 0:
+            return
+        scrollbar_height = self.tab_height * self.tab_height / self.active_tab_height
+        scrollbar_height = max(SCROLLBAR_MIN_HEIGHT, min(scrollbar_height, self.tab_height))
+        pos_x1 = self.width - SCROLLBAR_WIDTH
+        pos_y1 = offset + (self.active_tab_scroll / max_scroll) * (self.tab_height - scrollbar_height)
+        pos_x2 = self.width
+        pos_y2 = pos_y1 + scrollbar_height
+        DrawRect(skia.Rect.MakeLTRB(pos_x1, pos_y1, pos_x2, pos_y2), "blue").execute(canvas)
+
 
 class Tab:
-    def __init__(self, width: int, tab_height: int):
+    def __init__(self, window, width: int, tab_height: int):
+        self.window = window
         self.width = width
         self.tab_height = tab_height
         self.nodes = None
         self.document = None
         self.scroll = 0
+        self.scroll_changed_in_tab = False
         self.display_list = []
         self.url = None
         self.history = []
         self.title = ""
         self.focus = None
+        self.js = None
+        self.needs_render = False
+        self.task_runner = TaskRunner(self)
+        self.task_runner.start_thread()
 
     @property
     def doc_height(self):
-        if self.nodes is None:
+        if self.document is None:
             return 0
         return self.document.height + 2 * VSTEP
 
@@ -298,21 +590,26 @@ class Tab:
     def max_scroll(self):
         return max(0, self.doc_height - self.tab_height)
 
-    def scroll_down(self):
-        self.scroll = min(self.scroll + SCROLL_STEP, self.max_scroll)
-
-    def scroll_up(self):
-        self.scroll = max(0, self.scroll - SCROLL_STEP)
+    def clamp_scroll(self, scroll):
+        height = math.ceil(self.document.height + 2 * VSTEP)
+        maxscroll = height - self.tab_height
+        return max(0, min(scroll, maxscroll))
 
     def resize(self, width: int, tab_height: int):
         self.width = width
         self.tab_height = tab_height
         if self.nodes is None:
             return
+        self.set_needs_render()
         self.render()
         self.scroll = min(self.scroll, self.max_scroll)
 
+    def set_needs_render(self):
+        self.needs_render = True
+        self.window.set_needs_animation_frame(self)
+
     def click(self, x, y):
+        self.render()
         self.focus = None
         y += self.scroll
         objs = [obj for obj in tree_to_list(self.document, [])
@@ -335,7 +632,8 @@ class Tab:
                 self.focus = elt
                 elt.is_focused = True
                 elt.attributes["value"] = ""
-                return self.render()
+                self.set_needs_render()
+                return
             elif elt.tag == "button":
                 if self.js.dispatch_event("click", elt): return
                 while elt:
@@ -351,6 +649,9 @@ class Tab:
             self.load(back)
 
     def load(self, url: URL, payload=None):
+        self.scroll = 0
+        self.scroll_changed_in_tab = True
+        self.task_runner.clear_pending_tasks()
         headers, body = url.request(self.url, payload)
         self.url = url
         self.history.append(url)
@@ -363,6 +664,8 @@ class Tab:
                     self.allowed_origins.append(URL(origin).origin())
         self.nodes = HTMLParser(body).parse()
         self.rules = DEFAULT_STYLE_SHEET.copy()
+        if self.js:
+            self.js.discarded = True
         self.js = JSContext(self)
         node_list = tree_to_list(self.nodes, [])
         #<title> 태그의 텍스트를 받아온다.
@@ -384,7 +687,8 @@ class Tab:
                 header, body = script_url.request(url)
             except:
                 continue
-            self.js.run(script_url, body)
+            task = Task(self.js.run, script_url, body)
+            self.task_runner.schedule_task(task)
         #<link> 태그의 스타일시트를 받아온다.
         links = [node.attributes["href"] for node in node_list
                 if isinstance(node, Element) and node.tag == "link"
@@ -406,19 +710,48 @@ class Tab:
         for style_node in style_nodes:
             css = "".join( child.text for child in style_node.children if isinstance(child, Text))
             self.rules.extend(CSSParser(css).parse())
-        self.scroll = 0
-        self.render()
+        self.set_needs_render()
 
     def allowed_request(self, url):
         return self.allowed_origins == None or \
             url.origin() in self.allowed_origins
 
+    def run_animation_frame(self, scroll):
+        # 브라우저 스레드의 스크롤을 받되, 이 탭이 이미 스크롤을 바꿨으면 유지한다.
+        if not self.scroll_changed_in_tab:
+            self.scroll = scroll
+        if self.js:
+            self.js.evaluate("evaljs", "__runRAFHandlers()")
+        self.render()
+        if self.document is None:
+            return
+        document_height = math.ceil(self.document.height + 2 * VSTEP)
+        commit_scroll = None
+        if self.scroll_changed_in_tab:
+            commit_scroll = self.scroll
+        commit_data = CommitData(
+            self.url, commit_scroll, document_height, self.display_list, self.title)
+        self.display_list = None
+        self.window.commit(self, commit_data)
+        self.scroll_changed_in_tab = False
+
     def render(self):
-        style(self.nodes, (sorted(self.rules, key=cascade_priority))) #각 노드에 스타일을 적용한다.
-        self.document = DocumentLayout(self.nodes, width=self.width) #레이아웃 트리(x, y, width, height)를 만든다.
-        self.document.layout()
-        self.display_list = []
-        paint_tree(self.document, self.display_list)
+        if not self.needs_render:
+            return
+        self.window.browser.measure.time('render')
+        try:
+            style(self.nodes, (sorted(self.rules, key=cascade_priority))) #각 노드에 스타일을 적용한다.
+            self.document = DocumentLayout(self.nodes, width=self.width) #레이아웃 트리(x, y, width, height)를 만든다.
+            self.document.layout()
+            self.display_list = []
+            paint_tree(self.document, self.display_list)
+            self.needs_render = False
+            clamped_scroll = self.clamp_scroll(self.scroll)
+            if clamped_scroll != self.scroll:
+                self.scroll_changed_in_tab = True
+            self.scroll = clamped_scroll
+        finally:
+            self.window.browser.measure.stop('render')
 
     def raster(self, canvas):
         for cmd in self.display_list:
@@ -439,7 +772,7 @@ class Tab:
         if self.focus:
             if self.js.dispatch_event("keydown", self.focus): return
             self.focus.attributes["value"] += char
-            self.render()
+            self.set_needs_render()
 
     def submit_form(self, elt):
         if self.js.dispatch_event("submit", elt): return
@@ -512,3 +845,7 @@ def mainloop(browser):
                 if isinstance(text, bytes):
                     text = text.decode("utf8")
                 window.handle_key(text.replace("\x00", ""))
+        # 탭 일은 각 탭의 메인 스레드가 한다. 이 스레드는 픽셀을 창에 옮긴다.
+        for window in list(browser.windows):
+            window.raster_and_draw()
+            window.schedule_animation_frame()
