@@ -20,7 +20,7 @@ from constants import (
 from chrome import NEW_TAB_URL, Chrome
 from cssParser import CSSParser, cascade_priority, style, tree_to_list
 from documentLayout import DocumentLayout
-from blockLayout import Element, HTMLParser, Text, paint_tree
+from blockLayout import Element, HTMLParser, Text, paint_tree, print_tree
 from draw import DrawRect
 from url import URL
 
@@ -796,6 +796,8 @@ class Tab:
             self.document.layout()
             self.display_list = []
             paint_tree(self.document, self.display_list)
+            for item in self.display_list:
+                print_tree(item)
             self.needs_render = False
             clamped_scroll = self.clamp_scroll(self.scroll)
             if clamped_scroll != self.scroll:
