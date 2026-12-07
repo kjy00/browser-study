@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.parse
 from JSContext import JSContext
+import OpenGL.GL
 import sdl2
 import skia
 
@@ -19,7 +20,7 @@ from constants import (
 from chrome import NEW_TAB_URL, Chrome
 from cssParser import CSSParser, cascade_priority, style, tree_to_list
 from documentLayout import DocumentLayout
-from blockLayout import Element, HTMLParser, Text, paint_tree
+from blockLayout import Element, HTMLParser, Text, paint_tree, print_tree
 from draw import DrawRect
 from url import URL
 
@@ -195,7 +196,7 @@ class Browser:
     def close_window(self, window):
         self.windows.remove(window)
         self.windows_by_id.pop(window.window_id, None)
-        sdl2.SDL_DestroyWindow(window.sdl_window)
+        window.destroy()
         self.quit_tabs([window])
         if not self.windows:
             self.measure.finish()
@@ -206,7 +207,7 @@ class Browser:
         self.quit_tabs(list(self.windows))
         self.measure.finish()
         for window in list(self.windows):
-            sdl2.SDL_DestroyWindow(window.sdl_window)
+            window.destroy()
         self.windows.clear()
         self.windows_by_id.clear()
 
@@ -220,13 +221,21 @@ class Window:
         self.focus = None
         self.width = WIDTH
         self.height = HEIGHT
+        # SDL은 이 값을 다음에 만들 창에 적용하므로, 창보다 먼저 둔다.
+        sdl2.SDL_GL_SetAttribute(sdl2.SDL_GL_CONTEXT_MAJOR_VERSION, 3)
+        sdl2.SDL_GL_SetAttribute(sdl2.SDL_GL_CONTEXT_MINOR_VERSION, 2)
+        sdl2.SDL_GL_SetAttribute(
+            sdl2.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG, True)
+        sdl2.SDL_GL_SetAttribute(
+            sdl2.SDL_GL_CONTEXT_PROFILE_MASK,
+            sdl2.SDL_GL_CONTEXT_PROFILE_CORE)
         self.sdl_window = sdl2.SDL_CreateWindow(
             b"Browser",
             sdl2.SDL_WINDOWPOS_CENTERED,
             sdl2.SDL_WINDOWPOS_CENTERED,
             self.width,
             self.height,
-            sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE)
+            sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE | sdl2.SDL_WINDOW_OPENGL)
         if not self.sdl_window:
             message = sdl2.SDL_GetError()
             if isinstance(message, bytes):
@@ -238,10 +247,20 @@ class Window:
             self.sdl_window, ctypes.byref(shown_w), ctypes.byref(shown_h))
         self.width = shown_w.value
         self.height = shown_h.value
+        self.gl_context = sdl2.SDL_GL_CreateContext(self.sdl_window)
+        if not self.gl_context:
+            message = sdl2.SDL_GetError()
+            if isinstance(message, bytes):
+                message = message.decode()
+            raise RuntimeError(message)
+        print(("OpenGL initialized: vendor={}," +
+            "renderer={}").format(
+            OpenGL.GL.glGetString(OpenGL.GL.GL_VENDOR),
+            OpenGL.GL.glGetString(OpenGL.GL.GL_RENDERER)))
+        self.skia_context = skia.GrDirectContext.MakeGL()
         self.chrome = Chrome(self)
         self.root_surface = self.make_root_surface()
-        self.chrome_surface = skia.Surface(
-            self.width, math.ceil(self.chrome.bottom))
+        self.chrome_surface = self.make_chrome_surface()
         self.tab_surface = None
         self.lock = threading.RLock()
         self.animation_timer = None
@@ -252,23 +271,61 @@ class Window:
         self.active_tab_height = 0
         self.active_tab_display_list = None
         self.active_tab_title = ""
-        if sdl2.SDL_BYTEORDER == sdl2.SDL_BIG_ENDIAN:
-            self.RED_MASK = 0xff000000
-            self.GREEN_MASK = 0x00ff0000
-            self.BLUE_MASK = 0x0000ff00
-            self.ALPHA_MASK = 0x000000ff
-        else:
-            self.RED_MASK = 0x000000ff
-            self.GREEN_MASK = 0x0000ff00
-            self.BLUE_MASK = 0x00ff0000
-            self.ALPHA_MASK = 0xff000000
+    def use_gl(self):
+        # OpenGL 상태는 스레드에 하나뿐이다. 이 창의 컨텍스트를 현재 것으로 잡는다.
+        sdl2.SDL_GL_MakeCurrent(self.sdl_window, self.gl_context)
+
+    def destroy(self):
+        if self.gl_context and self.sdl_window:
+            sdl2.SDL_GL_MakeCurrent(self.sdl_window, self.gl_context)
+        self.root_surface = None
+        self.chrome_surface = None
+        self.tab_surface = None
+        self.skia_context = None
+        if self.gl_context:
+            sdl2.SDL_GL_DeleteContext(self.gl_context)
+            self.gl_context = None
+        if self.sdl_window:
+            sdl2.SDL_DestroyWindow(self.sdl_window)
+            self.sdl_window = None
+
+    def drawable_size(self):
+        draw_w, draw_h = ctypes.c_int(), ctypes.c_int()
+        sdl2.SDL_GL_GetDrawableSize(
+            self.sdl_window, ctypes.byref(draw_w), ctypes.byref(draw_h))
+        return draw_w.value, draw_h.value
 
     def make_root_surface(self):
-        return skia.Surface.MakeRaster(
-            skia.ImageInfo.Make(
-                self.width, self.height,
-                ct=skia.kRGBA_8888_ColorType,
-                at=skia.kUnpremul_AlphaType))
+        # 프레임버퍼 0은 이 창의 화면이다. 맥에서는 포인트보다 픽셀이 더 많다.
+        self.use_gl()
+        draw_w, draw_h = self.drawable_size()
+        surface = skia.Surface.MakeFromBackendRenderTarget(
+            self.skia_context,
+            skia.GrBackendRenderTarget(
+                draw_w, draw_h, 0, 0,
+                skia.GrGLFramebufferInfo(0, OpenGL.GL.GL_RGBA8)),
+            skia.kBottomLeft_GrSurfaceOrigin,
+            skia.kRGBA_8888_ColorType,
+            skia.ColorSpace.MakeSRGB())
+        assert surface is not None
+        return surface
+
+    def make_chrome_surface(self):
+        self.use_gl()
+        surface = skia.Surface.MakeRenderTarget(
+            self.skia_context, skia.Budgeted.kNo,
+            skia.ImageInfo.MakeN32Premul(
+                self.width, math.ceil(self.chrome.bottom)))
+        assert surface is not None
+        return surface
+
+    def make_tab_surface(self, tab_height):
+        self.use_gl()
+        surface = skia.Surface.MakeRenderTarget(
+            self.skia_context, skia.Budgeted.kNo,
+            skia.ImageInfo.MakeN32Premul(self.width, math.ceil(tab_height)))
+        assert surface is not None
+        return surface
 
     @property
     def tab_height(self):
@@ -412,8 +469,7 @@ class Window:
         self.width = width
         self.height = height
         self.root_surface = self.make_root_surface()
-        self.chrome_surface = skia.Surface(
-            self.width, math.ceil(self.chrome.bottom))
+        self.chrome_surface = self.make_chrome_surface()
         for tab in self.tabs:
             tab.task_runner.schedule_task(
                 Task(tab.resize, self.width, self.tab_height))
@@ -449,6 +505,7 @@ class Window:
         if not self.needs_raster_and_draw:
             self.lock.release()
             return
+        self.use_gl()
         self.browser.measure.time('raster_and_draw')
         try:
             self.raster_chrome()
@@ -484,7 +541,7 @@ class Window:
         if not self.tab_surface \
                 or tab_height != self.tab_surface.height() \
                 or self.width != self.tab_surface.width():
-            self.tab_surface = skia.Surface(self.width, tab_height)
+            self.tab_surface = self.make_tab_surface(tab_height)
         canvas = self.tab_surface.getCanvas()
         canvas.clear(skia.ColorWHITE)
         for cmd in self.active_tab_display_list:
@@ -504,26 +561,16 @@ class Window:
             self.lock.release()
 
     def _draw_locked(self):
+        self.use_gl()
         self.composite()
         if self.tab_surface is None:
             return
         if self.active_tab_title:
             sdl2.SDL_SetWindowTitle(
                 self.sdl_window, self.active_tab_title.encode("utf8"))
-
-        skia_image = self.root_surface.makeImageSnapshot()
-        skia_bytes = skia_image.tobytes()
-        depth = 32
-        pitch = 4 * self.width
-        sdl_surface = sdl2.SDL_CreateRGBSurfaceFrom(
-            skia_bytes, self.width, self.height, depth, pitch,
-            self.RED_MASK, self.GREEN_MASK,
-            self.BLUE_MASK, self.ALPHA_MASK)
-        rect = sdl2.SDL_Rect(0, 0, self.width, self.height)
-        window_surface = sdl2.SDL_GetWindowSurface(self.sdl_window)
-        sdl2.SDL_BlitSurface(sdl_surface, rect, window_surface, rect)
-        sdl2.SDL_UpdateWindowSurface(self.sdl_window)
-        sdl2.SDL_FreeSurface(sdl_surface)
+        # GPU에 쌓인 명령을 실행하고, 더블 버퍼의 뒷면을 화면으로 올린다.
+        self.root_surface.flushAndSubmit()
+        sdl2.SDL_GL_SwapWindow(self.sdl_window)
 
     def composite(self):
         # 탭 표면과 크롬 표면을 루트 표면에 합친다. 스크롤은 탭 표면을 옮기기만 한다.
@@ -531,6 +578,9 @@ class Window:
             return
         canvas = self.root_surface.getCanvas()
         canvas.clear(skia.ColorWHITE)
+        draw_w, draw_h = self.drawable_size()
+        canvas.save()
+        canvas.scale(draw_w / self.width, draw_h / self.height)
         tab_rect = skia.Rect.MakeLTRB(
             0, self.chrome.bottom, self.width, self.height)
         tab_offset = self.chrome.bottom - self.active_tab_scroll
@@ -544,6 +594,7 @@ class Window:
         canvas.save()
         canvas.clipRect(chrome_rect)
         self.chrome_surface.draw(canvas, 0, 0)
+        canvas.restore()
         canvas.restore()
 
     def paint_scrollbar(self, canvas, offset):
@@ -745,6 +796,8 @@ class Tab:
             self.document.layout()
             self.display_list = []
             paint_tree(self.document, self.display_list)
+            for item in self.display_list:
+                print_tree(item)
             self.needs_render = False
             clamped_scroll = self.clamp_scroll(self.scroll)
             if clamped_scroll != self.scroll:

@@ -51,6 +51,10 @@ class DrawText:
         self.text = text
         self.font = font
         self.color = color
+        self.children = []
+
+    def __repr__(self):
+        return "DrawText(text={})".format(self.text)
 
     def execute(self, canvas):
         paint = skia.Paint(
@@ -65,6 +69,13 @@ class DrawRect:
     def __init__(self, rect, color):
         self.rect = rect
         self.color = color
+        self.children = []
+
+    def __repr__(self):
+        return ("DrawRect(top={} left={} " +
+            "bottom={} right={} color={})").format(
+            self.rect.top(), self.rect.left(),
+            self.rect.bottom(), self.rect.right(), self.color)
 
     def execute(self, canvas):
         paint = skia.Paint(
@@ -77,6 +88,10 @@ class DrawRRect:
         self.rect = rect
         self.rrect = skia.RRect.MakeRectXY(rect, radius, radius)
         self.color = color
+        self.children = []
+
+    def __repr__(self):
+        return "DrawRRect(color={})".format(self.color)
 
     def execute(self, canvas):
         paint = skia.Paint(
@@ -89,6 +104,10 @@ class DrawOutline:
         self.rect = rect
         self.color = color
         self.thickness = thickness
+        self.children = []
+
+    def __repr__(self):
+        return "DrawOutline(color={})".format(self.color)
 
     def execute(self, canvas):
         paint = skia.Paint(
@@ -103,6 +122,10 @@ class DrawLine:
         self.rect = skia.Rect.MakeLTRB(x1, y1, x2, y2)
         self.color = color
         self.thickness = thickness
+        self.children = []
+
+    def __repr__(self):
+        return "DrawLine(color={})".format(self.color)
 
     def execute(self, canvas):
         path = skia.Path().moveTo(self.rect.left(), self.rect.top()) \
@@ -125,6 +148,16 @@ class Blend:
         self.rect = skia.Rect.MakeEmpty()
         for cmd in self.children:
             self.rect.join(cmd.rect)
+
+    def __repr__(self):
+        args = ""
+        if self.opacity < 1:
+            args += ", opacity={}".format(self.opacity)
+        if self.blend_mode:
+            args += ", blend_mode={}".format(self.blend_mode)
+        if not args:
+            args = ", <no-op>"
+        return "Blend({})".format(args[2:])
 
     def execute(self, canvas):
         paint = skia.Paint(
