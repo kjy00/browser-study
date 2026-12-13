@@ -14,7 +14,8 @@ def tree_to_list(tree, list):
     return list
 
 # HTML 트리를 재귀로 돌면서 style 속성을 파싱 후 딕셔너리 형태로 저장
-def style(node, rules):
+def style(node, rules, tab):
+    old_style = node.style
     node.style = {}
     for property, default_value in INHERITED_PROPERTIES.items():
         if node.parent:
@@ -37,8 +38,52 @@ def style(node, rules):
         node_pct = float(node.style["font-size"][:-1]) / 100
         parent_px = float(parent_font_size[:-2])
         node.style["font-size"] = str(node_pct * parent_px) + "px"
+    if old_style:
+        transitions = diff_styles(old_style, node.style)
+        for property, (old_value, new_value, num_frames) in transitions.items():
+            if property == "opacity":
+                tab.set_needs_render()
+                animation = NumericAnimation(old_value, new_value, num_frames)
+                node.animations[property] = animation
+                node.style[property] = animation.animate()
     for child in node.children:
-        style(child, rules)
+        style(child, rules, tab)
+
+def parse_transition(value):
+    properties = {}
+    if not value:
+        return properties
+    from browser import REFRESH_RATE_SEC
+    for item in value.split(","):
+        property, duration = item.split(" ", 1)
+        frames = int(float(duration[:-1]) / REFRESH_RATE_SEC)
+        properties[property] = frames
+    return properties
+
+def diff_styles(old_style, new_style):
+    transitions = {}
+    for property, num_frames in parse_transition(new_style.get("transition")).items():
+        if property not in old_style: continue
+        if property not in new_style: continue
+        old_value = old_style[property]
+        new_value = new_style[property]
+        if old_value == new_value: continue
+        transitions[property] = (old_value, new_value, num_frames)
+    return transitions
+
+class NumericAnimation:
+    def __init__(self, old_value, new_value, num_frames):
+        self.old_value = float(old_value)
+        self.new_value = float(new_value)
+        self.num_frames = num_frames
+        self.frame_count = 1
+        self.change_per_frame = (self.new_value - self.old_value) / num_frames
+
+    def animate(self):
+        self.frame_count += 1
+        if self.frame_count >= self.num_frames:
+            return
+        return str(self.old_value + self.change_per_frame * self.frame_count)
 
 def cascade_priority(rule): 
     selector, body = rule
@@ -69,19 +114,25 @@ class CSSParser:
             raise Exception("Parsing error")
         self.i += 1
 
-    def pair(self):
+    def until_chars(self, chars):
+        start = self.i
+        while self.i < len(self.s) and self.s[self.i] not in chars:
+            self.i += 1
+        return self.s[start:self.i]
+
+    def pair(self, until):
         prop = self.word()
         self.whitespace()
         self.literal(":")
         self.whitespace()
-        val = self.word()
-        return prop.casefold(), val
+        val = self.until_chars(until)
+        return prop.casefold(), val.strip()
 
     def body(self):
         pairs = {}
-        while self.i < len(self.s):
+        while self.i < len(self.s) and self.s[self.i] != "}":
             try:
-                prop, val = self.pair()
+                prop, val = self.pair([";", "}"])
                 pairs[prop] = val
                 self.whitespace()
                 self.literal(";")

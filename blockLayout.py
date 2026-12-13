@@ -44,6 +44,9 @@ class Text:
         self.text = text
         self.children = []
         self.is_focused = False
+        self.style = {}
+        self.animations = {}
+        self.blend_op = None
     def __repr__(self):
         return repr(self.text)
 
@@ -55,6 +58,9 @@ class Element:
         self.parent = parent
         self.attributes = attributes
         self.is_focused = False
+        self.style = {}
+        self.animations = {}
+        self.blend_op = None
     def __repr__(self):
         return "<" + self.tag + ">"
 
@@ -148,7 +154,26 @@ class HTMLParser:
                 break
 
     def get_attributes(self, text):
-        parts = text.split()
+        # 따옴표 안의 공백은 속성 값을 나누지 않는다. transform 값에 공백이 있다.
+        parts = []
+        current = ""
+        quote = None
+        for ch in text:
+            if quote:
+                current += ch
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+                current += ch
+            elif ch.isspace():
+                if current:
+                    parts.append(current)
+                    current = ""
+            else:
+                current += ch
+        if current:
+            parts.append(current)
         tag = parts[0].casefold()
         attributes = {}
         for attr_pair in parts[1:]:
