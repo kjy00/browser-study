@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.parse
 from JSContext import JSContext
+import OpenGL.GL
 import sdl2
 import skia
 
@@ -19,8 +20,18 @@ from constants import (
 from chrome import NEW_TAB_URL, Chrome
 from cssParser import CSSParser, cascade_priority, style, tree_to_list
 from documentLayout import DocumentLayout
-from blockLayout import Element, HTMLParser, Text, paint_tree
-from draw import DrawRect
+from blockLayout import Element, HTMLParser, Text, paint_tree, print_tree
+from draw import (
+    SHOW_COMPOSITED_LAYER_BORDERS,
+    Blend,
+    DrawCompositedLayer,
+    DrawOutline,
+    DrawRect,
+    PaintCommand,
+    absolute_bounds_for_obj,
+    absolute_to_local,
+    local_to_absolute,
+)
 from url import URL
 
 DEFAULT_STYLE_SHEET = CSSParser(open("browser.css").read()).parse()
@@ -157,12 +168,14 @@ class TaskRunner:
 
 class CommitData:
     # 메인 스레드가 브라우저 스레드에 넘기는 화면 정보. 넘긴 뒤에는 메인 스레드가 고치지 않는다.
-    def __init__(self, url, scroll, height, display_list, title):
+    def __init__(self, url, scroll, height, display_list, title, composited_updates):
         self.url = url
         self.scroll = scroll
         self.height = height
         self.display_list = display_list
         self.title = title
+        # None이면 합성을 다시 하고, 딕셔너리면 그리기 목록의 효과만 갱신한다.
+        self.composited_updates = composited_updates
 
 
 class Browser:
@@ -195,7 +208,7 @@ class Browser:
     def close_window(self, window):
         self.windows.remove(window)
         self.windows_by_id.pop(window.window_id, None)
-        sdl2.SDL_DestroyWindow(window.sdl_window)
+        window.destroy()
         self.quit_tabs([window])
         if not self.windows:
             self.measure.finish()
@@ -206,10 +219,65 @@ class Browser:
         self.quit_tabs(list(self.windows))
         self.measure.finish()
         for window in list(self.windows):
-            sdl2.SDL_DestroyWindow(window.sdl_window)
+            window.destroy()
         self.windows.clear()
         self.windows_by_id.clear()
 
+
+def add_parent_pointers(nodes, parent=None):
+    for node in nodes:
+        node.parent = parent
+        add_parent_pointers(node.children, node)
+
+class CompositedLayer:
+    # 한 번 래스터한 그림을 GPU 텍스처에 남겨, 다음 프레임은 그 텍스처를 붙인다.
+    def __init__(self, skia_context, display_item):
+        self.skia_context = skia_context
+        self.surface = None
+        self.display_items = [display_item]
+
+    def can_merge(self, display_item):
+        return display_item.parent == self.display_items[0].parent
+
+    def add(self, display_item):
+        self.display_items.append(display_item)
+
+    def composited_bounds(self):
+        rect = skia.Rect.MakeEmpty()
+        for item in self.display_items:
+            rect.join(absolute_to_local(
+                item, local_to_absolute(item, item.rect)))
+        rect.outset(1, 1)
+        return rect
+
+    def absolute_bounds(self):
+        rect = skia.Rect.MakeEmpty()
+        for item in self.display_items:
+            rect.join(local_to_absolute(item, item.rect))
+        return rect
+
+    def raster(self):
+        bounds = self.composited_bounds()
+        if bounds.isEmpty():
+            return
+        irect = bounds.roundOut()
+        if not self.surface:
+            self.surface = skia.Surface.MakeRenderTarget(
+                self.skia_context, skia.Budgeted.kNo,
+                skia.ImageInfo.MakeN32Premul(
+                    int(irect.width()), int(irect.height())))
+            assert self.surface is not None
+        canvas = self.surface.getCanvas()
+        canvas.clear(skia.ColorTRANSPARENT)
+        canvas.save()
+        canvas.translate(-bounds.left(), -bounds.top())
+        for item in self.display_items:
+            item.execute(canvas)
+        canvas.restore()
+        if SHOW_COMPOSITED_LAYER_BORDERS:
+            DrawOutline(
+                skia.Rect.MakeXYWH(1, 1, irect.width() - 2, irect.height() - 2),
+                "red", 1).execute(canvas)
 
 class Window:
     #창 하나. SDL 창과 크롬, 탭 표면을 가진다.
@@ -220,13 +288,21 @@ class Window:
         self.focus = None
         self.width = WIDTH
         self.height = HEIGHT
+        # SDL은 이 값을 다음에 만들 창에 적용하므로, 창보다 먼저 둔다.
+        sdl2.SDL_GL_SetAttribute(sdl2.SDL_GL_CONTEXT_MAJOR_VERSION, 3)
+        sdl2.SDL_GL_SetAttribute(sdl2.SDL_GL_CONTEXT_MINOR_VERSION, 2)
+        sdl2.SDL_GL_SetAttribute(
+            sdl2.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG, True)
+        sdl2.SDL_GL_SetAttribute(
+            sdl2.SDL_GL_CONTEXT_PROFILE_MASK,
+            sdl2.SDL_GL_CONTEXT_PROFILE_CORE)
         self.sdl_window = sdl2.SDL_CreateWindow(
             b"Browser",
             sdl2.SDL_WINDOWPOS_CENTERED,
             sdl2.SDL_WINDOWPOS_CENTERED,
             self.width,
             self.height,
-            sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE)
+            sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE | sdl2.SDL_WINDOW_OPENGL)
         if not self.sdl_window:
             message = sdl2.SDL_GetError()
             if isinstance(message, bytes):
@@ -238,37 +314,90 @@ class Window:
             self.sdl_window, ctypes.byref(shown_w), ctypes.byref(shown_h))
         self.width = shown_w.value
         self.height = shown_h.value
+        self.gl_context = sdl2.SDL_GL_CreateContext(self.sdl_window)
+        if not self.gl_context:
+            message = sdl2.SDL_GetError()
+            if isinstance(message, bytes):
+                message = message.decode()
+            raise RuntimeError(message)
+        print(("OpenGL initialized: vendor={}," +
+            "renderer={}").format(
+            OpenGL.GL.glGetString(OpenGL.GL.GL_VENDOR),
+            OpenGL.GL.glGetString(OpenGL.GL.GL_RENDERER)))
+        self.skia_context = skia.GrDirectContext.MakeGL()
         self.chrome = Chrome(self)
         self.root_surface = self.make_root_surface()
-        self.chrome_surface = skia.Surface(
-            self.width, math.ceil(self.chrome.bottom))
+        self.chrome_surface = self.make_chrome_surface()
         self.tab_surface = None
         self.lock = threading.RLock()
         self.animation_timer = None
-        self.needs_raster_and_draw = False
+        self.needs_composite = False
+        self.needs_raster = False
+        self.needs_draw = False
+        self.composited_updates = {}
+        self.composited_layers = []
+        self.draw_list = []
         self.needs_animation_frame = True
         self.active_tab_url = None
         self.active_tab_scroll = 0
         self.active_tab_height = 0
         self.active_tab_display_list = None
         self.active_tab_title = ""
-        if sdl2.SDL_BYTEORDER == sdl2.SDL_BIG_ENDIAN:
-            self.RED_MASK = 0xff000000
-            self.GREEN_MASK = 0x00ff0000
-            self.BLUE_MASK = 0x0000ff00
-            self.ALPHA_MASK = 0x000000ff
-        else:
-            self.RED_MASK = 0x000000ff
-            self.GREEN_MASK = 0x0000ff00
-            self.BLUE_MASK = 0x00ff0000
-            self.ALPHA_MASK = 0xff000000
+    def use_gl(self):
+        # OpenGL 상태는 스레드에 하나뿐이다. 이 창의 컨텍스트를 현재 것으로 잡는다.
+        sdl2.SDL_GL_MakeCurrent(self.sdl_window, self.gl_context)
+
+    def destroy(self):
+        if self.gl_context and self.sdl_window:
+            sdl2.SDL_GL_MakeCurrent(self.sdl_window, self.gl_context)
+        self.root_surface = None
+        self.chrome_surface = None
+        self.tab_surface = None
+        self.skia_context = None
+        if self.gl_context:
+            sdl2.SDL_GL_DeleteContext(self.gl_context)
+            self.gl_context = None
+        if self.sdl_window:
+            sdl2.SDL_DestroyWindow(self.sdl_window)
+            self.sdl_window = None
+
+    def drawable_size(self):
+        draw_w, draw_h = ctypes.c_int(), ctypes.c_int()
+        sdl2.SDL_GL_GetDrawableSize(
+            self.sdl_window, ctypes.byref(draw_w), ctypes.byref(draw_h))
+        return draw_w.value, draw_h.value
 
     def make_root_surface(self):
-        return skia.Surface.MakeRaster(
-            skia.ImageInfo.Make(
-                self.width, self.height,
-                ct=skia.kRGBA_8888_ColorType,
-                at=skia.kUnpremul_AlphaType))
+        # 프레임버퍼 0은 이 창의 화면이다. 맥에서는 포인트보다 픽셀이 더 많다.
+        self.use_gl()
+        draw_w, draw_h = self.drawable_size()
+        surface = skia.Surface.MakeFromBackendRenderTarget(
+            self.skia_context,
+            skia.GrBackendRenderTarget(
+                draw_w, draw_h, 0, 0,
+                skia.GrGLFramebufferInfo(0, OpenGL.GL.GL_RGBA8)),
+            skia.kBottomLeft_GrSurfaceOrigin,
+            skia.kRGBA_8888_ColorType,
+            skia.ColorSpace.MakeSRGB())
+        assert surface is not None
+        return surface
+
+    def make_chrome_surface(self):
+        self.use_gl()
+        surface = skia.Surface.MakeRenderTarget(
+            self.skia_context, skia.Budgeted.kNo,
+            skia.ImageInfo.MakeN32Premul(
+                self.width, math.ceil(self.chrome.bottom)))
+        assert surface is not None
+        return surface
+
+    def make_tab_surface(self, tab_height):
+        self.use_gl()
+        surface = skia.Surface.MakeRenderTarget(
+            self.skia_context, skia.Budgeted.kNo,
+            skia.ImageInfo.MakeN32Premul(self.width, math.ceil(tab_height)))
+        assert surface is not None
+        return surface
 
     @property
     def tab_height(self):
@@ -296,6 +425,9 @@ class Window:
         if tab != self.active_tab:
             tab.scroll_changed_in_tab = True
         self.active_tab = tab
+        self.composited_layers = []
+        self.draw_list = []
+        self.composited_updates = {}
         self.active_tab_scroll = 0
         self.active_tab_url = None
         self.active_tab_height = 0
@@ -330,7 +462,7 @@ class Window:
             return False
         self.active_tab_scroll = self.clamp_scroll(
             self.active_tab_scroll + step)
-        self.set_needs_raster_and_draw()
+        self.set_needs_draw()
         self.needs_animation_frame = True
         return True
 
@@ -364,12 +496,12 @@ class Window:
         if e.y < self.chrome.bottom:
             self.focus = None
             self.chrome.click(e.x, e.y)
-            self.set_needs_raster_and_draw()
+            self.set_needs_raster()
         else:
             if self.focus != "content":
                 self.focus = "content"
                 self.chrome.blur()
-                self.set_needs_raster_and_draw()
+                self.set_needs_raster()
             tab_y = e.y - self.chrome.bottom
             task = Task(self.active_tab.click, e.x, tab_y)
             self.active_tab.task_runner.schedule_task(task)
@@ -380,7 +512,7 @@ class Window:
         if not (0x20 <= ord(char) < 0x7f): return
         self.lock.acquire(blocking=True)
         if self.chrome.keypress(char):
-            self.set_needs_raster_and_draw()
+            self.set_needs_raster()
         elif self.focus == "content" and self.active_tab is not None:
             task = Task(self.active_tab.keypress, char)
             self.active_tab.task_runner.schedule_task(task)
@@ -389,14 +521,14 @@ class Window:
     def handle_enter(self):
         self.lock.acquire(blocking=True)
         if self.chrome.enter():
-            self.set_needs_raster_and_draw()
+            self.set_needs_raster()
         self.lock.release()
 
     def handle_backspace(self):
         self.lock.acquire(blocking=True)
         if self.chrome.focus == "address bar":
             self.chrome.delete()
-            self.set_needs_raster_and_draw()
+            self.set_needs_raster()
         self.lock.release()
 
     def handle_resize(self, width, height):
@@ -412,16 +544,24 @@ class Window:
         self.width = width
         self.height = height
         self.root_surface = self.make_root_surface()
-        self.chrome_surface = skia.Surface(
-            self.width, math.ceil(self.chrome.bottom))
+        self.chrome_surface = self.make_chrome_surface()
         for tab in self.tabs:
             tab.task_runner.schedule_task(
                 Task(tab.resize, self.width, self.tab_height))
-        self.set_needs_raster_and_draw()
+        self.set_needs_raster()
         self.lock.release()
 
-    def set_needs_raster_and_draw(self):
-        self.needs_raster_and_draw = True
+    def set_needs_raster(self):
+        self.needs_raster = True
+        self.needs_draw = True
+
+    def set_needs_composite(self):
+        self.needs_composite = True
+        self.needs_raster = True
+        self.needs_draw = True
+
+    def set_needs_draw(self):
+        self.needs_draw = True
 
     def set_needs_animation_frame(self, tab):
         self.lock.acquire(blocking=True)
@@ -441,22 +581,37 @@ class Window:
             if data.display_list:
                 self.active_tab_display_list = data.display_list
             self.animation_timer = None
-            self.set_needs_raster_and_draw()
+            self.composited_updates = data.composited_updates
+            if self.composited_updates is None:
+                self.composited_updates = {}
+                self.set_needs_composite()
+            else:
+                self.set_needs_draw()
         self.lock.release()
 
-    def raster_and_draw(self):
+    def composite_raster_and_draw(self):
         self.lock.acquire(blocking=True)
-        if not self.needs_raster_and_draw:
+        if not self.needs_composite and \
+                not self.needs_raster and \
+                not self.needs_draw:
             self.lock.release()
             return
-        self.browser.measure.time('raster_and_draw')
+        self.use_gl()
+        self.browser.measure.time('composite_raster_and_draw')
         try:
-            self.raster_chrome()
-            self.raster_tab()
-            self.draw()
-            self.needs_raster_and_draw = False
+            if self.needs_composite:
+                self.composite()
+            if self.needs_raster:
+                self.raster_chrome()
+                self.raster_tab()
+            if self.needs_draw:
+                self.paint_draw_list()
+                self.draw()
+            self.needs_composite = False
+            self.needs_raster = False
+            self.needs_draw = False
         finally:
-            self.browser.measure.stop('raster_and_draw')
+            self.browser.measure.stop('composite_raster_and_draw')
             self.lock.release()
 
     def schedule_animation_frame(self):
@@ -477,18 +632,8 @@ class Window:
         self.lock.release()
 
     def raster_tab(self):
-        # 브라우저 스레드가 가진 디스플레이 리스트만 그린다.
-        if not self.active_tab_display_list:
-            return
-        tab_height = max(math.ceil(self.active_tab_height), 1)
-        if not self.tab_surface \
-                or tab_height != self.tab_surface.height() \
-                or self.width != self.tab_surface.width():
-            self.tab_surface = skia.Surface(self.width, tab_height)
-        canvas = self.tab_surface.getCanvas()
-        canvas.clear(skia.ColorWHITE)
-        for cmd in self.active_tab_display_list:
-            cmd.execute(canvas)
+        for composited_layer in self.composited_layers:
+            composited_layer.raster()
 
     def raster_chrome(self):
         canvas = self.chrome_surface.getCanvas()
@@ -504,40 +649,19 @@ class Window:
             self.lock.release()
 
     def _draw_locked(self):
-        self.composite()
-        if self.tab_surface is None:
-            return
+        self.use_gl()
         if self.active_tab_title:
             sdl2.SDL_SetWindowTitle(
                 self.sdl_window, self.active_tab_title.encode("utf8"))
-
-        skia_image = self.root_surface.makeImageSnapshot()
-        skia_bytes = skia_image.tobytes()
-        depth = 32
-        pitch = 4 * self.width
-        sdl_surface = sdl2.SDL_CreateRGBSurfaceFrom(
-            skia_bytes, self.width, self.height, depth, pitch,
-            self.RED_MASK, self.GREEN_MASK,
-            self.BLUE_MASK, self.ALPHA_MASK)
-        rect = sdl2.SDL_Rect(0, 0, self.width, self.height)
-        window_surface = sdl2.SDL_GetWindowSurface(self.sdl_window)
-        sdl2.SDL_BlitSurface(sdl_surface, rect, window_surface, rect)
-        sdl2.SDL_UpdateWindowSurface(self.sdl_window)
-        sdl2.SDL_FreeSurface(sdl_surface)
-
-    def composite(self):
-        # 탭 표면과 크롬 표면을 루트 표면에 합친다. 스크롤은 탭 표면을 옮기기만 한다.
-        if self.tab_surface is None:
-            return
         canvas = self.root_surface.getCanvas()
         canvas.clear(skia.ColorWHITE)
-        tab_rect = skia.Rect.MakeLTRB(
-            0, self.chrome.bottom, self.width, self.height)
-        tab_offset = self.chrome.bottom - self.active_tab_scroll
+        draw_w, draw_h = self.drawable_size()
         canvas.save()
-        canvas.clipRect(tab_rect)
-        canvas.translate(0, tab_offset)
-        self.tab_surface.draw(canvas, 0, 0)
+        canvas.scale(draw_w / self.width, draw_h / self.height)
+        canvas.save()
+        canvas.translate(0, self.chrome.bottom - self.active_tab_scroll)
+        for item in self.draw_list:
+            item.execute(canvas)
         canvas.restore()
         self.paint_scrollbar(canvas, self.chrome.bottom)
         chrome_rect = skia.Rect.MakeLTRB(0, 0, self.width, self.chrome.bottom)
@@ -545,6 +669,74 @@ class Window:
         canvas.clipRect(chrome_rect)
         self.chrome_surface.draw(canvas, 0, 0)
         canvas.restore()
+        canvas.restore()
+        # GPU에 쌓인 명령을 실행하고, 더블 버퍼의 뒷면을 화면으로 올린다.
+        self.root_surface.flushAndSubmit()
+        sdl2.SDL_GL_SwapWindow(self.sdl_window)
+
+    def composite(self):
+        # 디스플레이 리스트를 다시 래스터할 레이어와, 매 프레임 그릴 효과로 나눈다.
+        self.composited_layers = []
+        if not self.active_tab_display_list:
+            return
+        add_parent_pointers(self.active_tab_display_list)
+        all_commands = []
+        for cmd in self.active_tab_display_list:
+            all_commands = tree_to_list(cmd, all_commands)
+        non_composited_commands = [cmd
+            for cmd in all_commands
+            if isinstance(cmd, PaintCommand) or not cmd.needs_compositing
+            if not cmd.parent or cmd.parent.needs_compositing
+        ]
+        for cmd in non_composited_commands:
+            did_break = False
+            for layer in reversed(self.composited_layers):
+                if layer.can_merge(cmd):
+                    layer.add(cmd)
+                    did_break = True
+                    break
+                elif skia.Rect.Intersects(
+                        layer.absolute_bounds(),
+                        local_to_absolute(cmd, cmd.rect)):
+                    self.composited_layers.append(
+                        CompositedLayer(self.skia_context, cmd))
+                    did_break = True
+                    break
+            if not did_break:
+                self.composited_layers.append(
+                    CompositedLayer(self.skia_context, cmd))
+        for layer in self.composited_layers:
+            bottom = layer.absolute_bounds().bottom()
+            if bottom > self.active_tab_height:
+                self.active_tab_height = bottom
+
+    def get_latest(self, effect):
+        node = effect.node
+        if node not in self.composited_updates:
+            return effect
+        if not isinstance(effect, Blend):
+            return effect
+        return self.composited_updates[node]
+
+    def paint_draw_list(self):
+        new_effects = {}
+        self.draw_list = []
+        for composited_layer in self.composited_layers:
+            current_effect = DrawCompositedLayer(composited_layer)
+            if not composited_layer.display_items:
+                continue
+            parent = composited_layer.display_items[0].parent
+            while parent:
+                new_parent = self.get_latest(parent)
+                if new_parent in new_effects:
+                    new_effects[new_parent].children.append(current_effect)
+                    break
+                else:
+                    current_effect = new_parent.clone(current_effect)
+                    new_effects[new_parent] = current_effect
+                    parent = parent.parent
+            if not parent:
+                self.draw_list.append(current_effect)
 
     def paint_scrollbar(self, canvas, offset):
         if not self.active_tab_display_list:
@@ -576,7 +768,10 @@ class Tab:
         self.title = ""
         self.focus = None
         self.js = None
-        self.needs_render = False
+        self.needs_style = False
+        self.needs_layout = False
+        self.needs_paint = False
+        self.composited_updates = []
         self.task_runner = TaskRunner(self)
         self.task_runner.start_thread()
 
@@ -605,16 +800,24 @@ class Tab:
         self.scroll = min(self.scroll, self.max_scroll)
 
     def set_needs_render(self):
-        self.needs_render = True
+        self.needs_style = True
+        self.window.set_needs_animation_frame(self)
+
+    def set_needs_layout(self):
+        self.needs_layout = True
+        self.window.set_needs_animation_frame(self)
+
+    def set_needs_paint(self):
+        self.needs_paint = True
         self.window.set_needs_animation_frame(self)
 
     def click(self, x, y):
         self.render()
         self.focus = None
         y += self.scroll
+        loc_rect = skia.Rect.MakeXYWH(x, y, 1, 1)
         objs = [obj for obj in tree_to_list(self.document, [])
-        if obj.x <= x < obj.x + obj.width
-        and obj.y <= y < obj.y + obj.height]
+            if obj.x is not None and absolute_bounds_for_obj(obj).intersects(loc_rect)]
         if not objs:
             return
         elt = objs[-1].node
@@ -722,6 +925,15 @@ class Tab:
             self.scroll = scroll
         if self.js:
             self.js.evaluate("evaljs", "__runRAFHandlers()")
+        if self.nodes:
+            for node in tree_to_list(self.nodes, []):
+                for (property_name, animation) in node.animations.items():
+                    value = animation.animate()
+                    if value:
+                        node.style[property_name] = value
+                        self.composited_updates.append(node)
+                        self.set_needs_paint()
+        needs_composite = self.needs_style or self.needs_layout
         self.render()
         if self.document is None:
             return
@@ -729,27 +941,44 @@ class Tab:
         commit_scroll = None
         if self.scroll_changed_in_tab:
             commit_scroll = self.scroll
+        composited_updates = None
+        if not needs_composite:
+            composited_updates = {}
+            for node in self.composited_updates:
+                composited_updates[node] = node.blend_op
+        self.composited_updates = []
         commit_data = CommitData(
-            self.url, commit_scroll, document_height, self.display_list, self.title)
+            self.url, commit_scroll, document_height, self.display_list,
+            self.title, composited_updates)
         self.display_list = None
         self.window.commit(self, commit_data)
         self.scroll_changed_in_tab = False
 
     def render(self):
-        if not self.needs_render:
+        if not (self.needs_style or self.needs_layout or self.needs_paint):
             return
         self.window.browser.measure.time('render')
         try:
-            style(self.nodes, (sorted(self.rules, key=cascade_priority))) #각 노드에 스타일을 적용한다.
-            self.document = DocumentLayout(self.nodes, width=self.width) #레이아웃 트리(x, y, width, height)를 만든다.
-            self.document.layout()
-            self.display_list = []
-            paint_tree(self.document, self.display_list)
-            self.needs_render = False
-            clamped_scroll = self.clamp_scroll(self.scroll)
-            if clamped_scroll != self.scroll:
-                self.scroll_changed_in_tab = True
-            self.scroll = clamped_scroll
+            if self.needs_style:
+                style(self.nodes, sorted(self.rules, key=cascade_priority), self)
+                self.needs_layout = True
+                self.needs_style = False
+            if self.needs_layout:
+                self.document = DocumentLayout(self.nodes, width=self.width)
+                self.document.layout()
+                self.needs_paint = True
+                self.needs_layout = False
+            if self.needs_paint:
+                self.display_list = []
+                paint_tree(self.document, self.display_list)
+                for item in self.display_list:
+                    print_tree(item)
+                self.needs_paint = False
+            if self.document is not None:
+                clamped_scroll = self.clamp_scroll(self.scroll)
+                if clamped_scroll != self.scroll:
+                    self.scroll_changed_in_tab = True
+                self.scroll = clamped_scroll
         finally:
             self.window.browser.measure.stop('render')
 
@@ -847,5 +1076,5 @@ def mainloop(browser):
                 window.handle_key(text.replace("\x00", ""))
         # 탭 일은 각 탭의 메인 스레드가 한다. 이 스레드는 픽셀을 창에 옮긴다.
         for window in list(browser.windows):
-            window.raster_and_draw()
+            window.composite_raster_and_draw()
             window.schedule_animation_frame()

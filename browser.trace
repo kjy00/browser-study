@@ -1,0 +1,1 @@
+{"traceEvents": [{ "name": "process_name","ph": "M","ts": 1797168511609674.0,"pid": 1, "cat": "__metadata","args": {"name": "Browser"}}, { "ph": "M", "name": "thread_name","pid": 1, "tid": 8335974784,"args": { "name": "Browser thread"}}]}
