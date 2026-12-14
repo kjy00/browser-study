@@ -51,7 +51,7 @@ class Text:
         self.text = text
         self.children = []
         self.is_focused = False
-        self.style = {}
+        self.style = ProtectedField()
         self.animations = {}
         self.blend_op = None
         self.layout_object = None
@@ -66,7 +66,7 @@ class Element:
         self.parent = parent
         self.attributes = attributes
         self.is_focused = False
-        self.style = {}
+        self.style = ProtectedField()
         self.animations = {}
         self.blend_op = None
         self.layout_object = None
@@ -210,7 +210,8 @@ class BlockLayout:
         # 자식 레이아웃 목록. 요소의 자식이 바뀌면 mark되고, set으로 다시 채운다.
         self.children = ProtectedField()
         self.zoom = ProtectedField()
-        self.width = None
+        self.width = ProtectedField()
+        self.temp_children = None
         self.height = None
         self.x = None
         self.y = None
@@ -219,7 +220,7 @@ class BlockLayout:
 
     def self_rect(self):
         return skia.Rect.MakeLTRB(self.x, self.y,
-            self.x + self.width, self.y + self.height)
+            self.x + self.width.get(), self.y + self.height)
 
     def paint(self):
         assert not self.children.dirty
@@ -227,9 +228,10 @@ class BlockLayout:
         if len(self.nodes) != 1:
             return cmds
         node = self.nodes[0]
-        bgcolor = node.style.get("background-color", "transparent")
+        style = node.style.get()
+        bgcolor = style.get("background-color", "transparent")
         if bgcolor != "transparent":
-            radius = float(node.style.get("border-radius", "0px")[:-2])
+            radius = float(style.get("border-radius", "0px")[:-2])
             cmds.append(DrawRRect(self.self_rect(), radius, bgcolor))
         if isinstance(node, Element) and node.is_focused \
                 and "contenteditable" in node.attributes:
@@ -239,7 +241,7 @@ class BlockLayout:
                 if isinstance(t, TextLayout)
             ]
             if text_nodes:
-                cmds.append(DrawCursor(text_nodes[-1], text_nodes[-1].width))
+                cmds.append(DrawCursor(text_nodes[-1], text_nodes[-1].width.get()))
             else:
                 cmds.append(DrawCursor(self, 0))
         return cmds
@@ -269,9 +271,9 @@ class BlockLayout:
 
     def layout(self):
         self.zoom.copy(self.parent.zoom)
+        self.width.copy(self.parent.width)
         mode = self.layout_mode()
         self.x = self.parent.x
-        self.width = self.parent.width
         if self.previous:
             self.y = self.previous.y + self.previous.height
         else:
@@ -315,13 +317,14 @@ class BlockLayout:
                     run_in = None
                 self.children.set(children)
         else:
-            # 줄 만들기를 건너뛰려면 줌 같은 의존성이 먼저 기록되어야 한다. 지금은 매번 다시 만든다.
-            self._open_lines = []
-            self.cursor_x = 0
-            self.new_line()
-            self.recurse(self.nodes)
-            self.children.set(self._open_lines)
-            self._open_lines = None
+            # 줄은 children이 더러울 때만 다시 만든다. 너비·줌·스타일을 읽은 기록이 그 표시를 켠다.
+            if self.children.dirty:
+                self.temp_children = []
+                self.cursor_x = 0
+                self.new_line()
+                self.recurse(self.nodes)
+                self.children.set(self.temp_children)
+                self.temp_children = None
         for child in self.children.get():
             child.layout()
         self.height = sum([child.height for child in self.children.get()])
@@ -340,30 +343,34 @@ class BlockLayout:
 
     def input(self, node):
         zoom = self.zoom.read(notify=self.children)
+        node_style = node.style.read(notify=self.children)
+        width = self.width.read(notify=self.children)
         w = INPUT_WIDTH_PX * zoom
-        if self.cursor_x + w > self.width:
+        if self.cursor_x + w > width:
             self.new_line()
-        line = self._open_lines[-1]
+        line = self.temp_children[-1]
         previous_word = line.children[-1] if line.children else None
         input = InputLayout(node, line, previous_word)
         line.children.append(input)
 
-        weight = node.style["font-weight"]
-        style = node.style["font-style"]
-        size = float(node.style["font-size"][:-2]) * 0.75 * zoom
+        weight = node_style["font-weight"]
+        style = node_style["font-style"]
+        size = float(node_style["font-size"][:-2]) * 0.75 * zoom
         font = get_font(size, weight, style)
         self.cursor_x += w + font.measureText(" ")
 
     def word(self, node, word):
         zoom = self.zoom.read(notify=self.children)
-        weight = node.style["font-weight"]
-        style = node.style["font-style"]
-        size = float(node.style["font-size"][:-2]) * 0.75 * zoom
+        node_style = node.style.read(notify=self.children)
+        width = self.width.read(notify=self.children)
+        weight = node_style["font-weight"]
+        style = node_style["font-style"]
+        size = float(node_style["font-size"][:-2]) * 0.75 * zoom
         font = get_font(size, weight, style)
         w = font.measureText(word)
-        if self.cursor_x + w > self.width:
+        if self.cursor_x + w > width:
             self.new_line()
-        line = self._open_lines[-1]
+        line = self.temp_children[-1]
         previous_word = line.children[-1] if line.children else None
         text = TextLayout(node, word, line, previous_word)
         line.children.append(text)
@@ -371,9 +378,9 @@ class BlockLayout:
 
     def new_line(self):
         self.cursor_x = 0
-        last_line = self._open_lines[-1] if self._open_lines else None
+        last_line = self.temp_children[-1] if self.temp_children else None
         new_line = LineLayout(self.nodes[0], self, last_line)
-        self._open_lines.append(new_line)
+        self.temp_children.append(new_line)
 
 def mark_children_dirty(node):
     # 요소의 자식이 바뀌면, 그 요소를 배치한 블록의 children을 다시 계산해야 한다.

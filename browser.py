@@ -950,7 +950,7 @@ class Tab:
                 for (property_name, animation) in node.animations.items():
                     value = animation.animate()
                     if value:
-                        node.style[property_name] = value
+                        node.style.get()[property_name] = value
                         self.composited_updates.append(node)
                         self.set_needs_paint()
         needs_composite = self.needs_style or self.needs_layout

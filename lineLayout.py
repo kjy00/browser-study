@@ -7,10 +7,11 @@ class LineLayout:
         self.previous = previous
         self.children = []
         self.zoom = ProtectedField()
+        self.width = ProtectedField()
     
     def layout(self):
         self.zoom.copy(self.parent.zoom)
-        self.width = self.parent.width
+        self.width.copy(self.parent.width)
         self.x = self.parent.x
         if self.previous:
             self.y = self.previous.y + self.previous.height 

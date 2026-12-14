@@ -68,6 +68,7 @@ class JSContext:
         # 다음 프레임의 render가 style 속성을 다시 읽어 투명도 같은 값을 반영한다.
         elt = self.handle_to_node[handle]
         elt.attributes["style"] = s
+        elt.style.mark()
         self.tab.set_needs_render()
     def dispatch_settimeout(self, handle):
         if self.discarded: return

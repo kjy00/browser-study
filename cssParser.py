@@ -18,37 +18,39 @@ def tree_to_list(tree, list):
 
 # HTML 트리를 재귀로 돌면서 style 속성을 파싱 후 딕셔너리 형태로 저장
 def style(node, rules, tab):
-    old_style = node.style
-    node.style = {}
+    old_style = node.style.value
+    new_style = {}
     for property, default_value in INHERITED_PROPERTIES.items():
         if node.parent:
-            node.style[property] = node.parent.style[property]
+            parent_style = node.parent.style.read(notify=node.style)
+            new_style[property] = parent_style[property]
         else:
-            node.style[property] = default_value
+            new_style[property] = default_value
     for selector, body in rules:
         if not selector.matches(node): continue
         for property, value in body.items():
-            node.style[property] = value
+            new_style[property] = value
     if isinstance(node, Element) and "style" in node.attributes:
         pairs = CSSParser(node.attributes["style"]).body()
         for property, value in pairs.items():
-            node.style[property] = value
-    if node.style["font-size"].endswith("%"):
+            new_style[property] = value
+    if new_style["font-size"].endswith("%"):
         if node.parent:
-            parent_font_size = node.parent.style["font-size"]
+            parent_font_size = node.parent.style.read(notify=node.style)["font-size"]
         else:
             parent_font_size = INHERITED_PROPERTIES["font-size"]
-        node_pct = float(node.style["font-size"][:-1]) / 100
+        node_pct = float(new_style["font-size"][:-1]) / 100
         parent_px = float(parent_font_size[:-2])
-        node.style["font-size"] = str(node_pct * parent_px) + "px"
+        new_style["font-size"] = str(node_pct * parent_px) + "px"
     if old_style:
-        transitions = diff_styles(old_style, node.style)
+        transitions = diff_styles(old_style, new_style)
         for property, (old_value, new_value, num_frames) in transitions.items():
             if property == "opacity":
                 tab.set_needs_render()
                 animation = NumericAnimation(old_value, new_value, num_frames)
                 node.animations[property] = animation
-                node.style[property] = animation.animate()
+                new_style[property] = animation.animate()
+    node.style.set(new_style)
     for child in node.children:
         style(child, rules, tab)
 
