@@ -1,6 +1,6 @@
 import skia
 
-from draw import DrawLine, DrawRRect, DrawText, paint_visual_effects
+from draw import DrawCursor, DrawRRect, DrawText, paint_visual_effects
 from fonts import get_font, linespace
 
 
@@ -12,6 +12,7 @@ class InputLayout:
         self.previous = previous
         self.children = []
         self.width = INPUT_WIDTH_PX
+        node.layout_object = self
 
     def layout(self):
         weight = self.node.style["font-weight"]
@@ -50,9 +51,8 @@ class InputLayout:
                 text = ""
         color = self.node.style["color"]
         cmds.append(DrawText(self.x, self.y, text, self.font, color))
-        if self.node.is_focused:
-            cx = self.x + self.font.measureText(text)
-            cmds.append(DrawLine(self.x, self.y, cx, self.y, "black", 1))
+        if self.node.is_focused and self.node.tag == "input":
+            cmds.append(DrawCursor(self, self.font.measureText(text)))
         return cmds
 
     def paint_effects(self, cmds):

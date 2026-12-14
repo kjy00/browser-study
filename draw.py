@@ -173,6 +173,11 @@ class DrawLine(PaintCommand):
         )
         canvas.drawPath(path, paint)
 
+def DrawCursor(elt, offset):
+    # 포커스된 입력의 끝, 또는 contenteditable의 마지막 글자 뒤에 세로 커서를 그린다.
+    x = elt.x + offset
+    return DrawLine(x, elt.y, x, elt.y + elt.height, "red", 1)
+
 class Blend(VisualEffect):
     # opacity와 mix-blend-mode를 한 레이어에서 같이 적용한다.
     # 효과가 없으면 레이어를 만들지 않는다.

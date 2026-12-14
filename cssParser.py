@@ -1,4 +1,4 @@
-from blockLayout import Element
+from blockLayout import Element, ProtectedField
 
 INHERITED_PROPERTIES = {
     "font-size": "16px",
@@ -9,7 +9,10 @@ INHERITED_PROPERTIES = {
 
 def tree_to_list(tree, list):
     list.append(tree)
-    for child in tree.children:
+    children = tree.children
+    if isinstance(children, ProtectedField):
+        children = children.get()
+    for child in children:
         tree_to_list(child, list)
     return list
 

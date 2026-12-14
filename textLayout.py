@@ -8,6 +8,7 @@ class TextLayout:
         self.parent = parent
         self.previous = previous
         self.children = []
+        node.layout_object = self
     def layout(self):
         weight = self.node.style["font-weight"]
         style = self.node.style["font-style"]

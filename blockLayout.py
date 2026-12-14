@@ -1,6 +1,6 @@
 import skia
 
-from draw import DrawRRect, paint_visual_effects
+from draw import DrawCursor, DrawRRect, paint_visual_effects
 from fonts import get_font
 from inputLayout import INPUT_WIDTH_PX, InputLayout
 from lineLayout import LineLayout
@@ -25,11 +25,35 @@ BLOCK_ELEMENTS = [
 def is_block_node(node):
     return isinstance(node, Element) and node.tag in BLOCK_ELEMENTS
 
+class ProtectedField:
+    # 필드 값과, 그 값이 아직 못 쓰는지 표시를 같이 둔다.
+    def __init__(self):
+        self.value = None
+        self.dirty = True
+
+    def mark(self):
+        if self.dirty: return
+        self.dirty = True
+
+    def get(self):
+        assert not self.dirty
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        self.dirty = False
+
+def layout_children(layout_object):
+    children = layout_object.children
+    if isinstance(children, ProtectedField):
+        return children.get()
+    return children
+
 def paint_tree(layout_object, display_list):
     cmds = []
     if layout_object.should_paint():
         cmds = layout_object.paint()
-    for child in layout_object.children:
+    for child in layout_children(layout_object):
         paint_tree(child, cmds)
     # 시각 효과는 자식까지 그린 뒤에, 그 요소 전체에 씌운다.
     if layout_object.should_paint():
@@ -47,6 +71,7 @@ class Text:
         self.style = {}
         self.animations = {}
         self.blend_op = None
+        self.layout_object = None
     def __repr__(self):
         return repr(self.text)
 
@@ -61,6 +86,7 @@ class Element:
         self.style = {}
         self.animations = {}
         self.blend_op = None
+        self.layout_object = None
     def __repr__(self):
         return "<" + self.tag + ">"
 
@@ -198,24 +224,40 @@ class BlockLayout:
             self.nodes = [self.nodes]
         self.parent = parent
         self.previous = previous
-        self.children = []
+        # 자식 레이아웃 목록. 요소의 자식이 바뀌면 mark되고, set으로 다시 채운다.
+        self.children = ProtectedField()
         self.width = None
         self.height = None
         self.x = None
         self.y = None
+        for node in self.nodes:
+            node.layout_object = self
 
     def self_rect(self):
         return skia.Rect.MakeLTRB(self.x, self.y,
             self.x + self.width, self.y + self.height)
 
     def paint(self):
+        assert not self.children.dirty
         cmds = []
         if len(self.nodes) != 1:
             return cmds
-        bgcolor = self.nodes[0].style.get("background-color", "transparent")
+        node = self.nodes[0]
+        bgcolor = node.style.get("background-color", "transparent")
         if bgcolor != "transparent":
-            radius = float(self.nodes[0].style.get("border-radius", "0px")[:-2])
+            radius = float(node.style.get("border-radius", "0px")[:-2])
             cmds.append(DrawRRect(self.self_rect(), radius, bgcolor))
+        if isinstance(node, Element) and node.is_focused \
+                and "contenteditable" in node.attributes:
+            from cssParser import tree_to_list
+            text_nodes = [
+                t for t in tree_to_list(self, [])
+                if isinstance(t, TextLayout)
+            ]
+            if text_nodes:
+                cmds.append(DrawCursor(text_nodes[-1], text_nodes[-1].width))
+            else:
+                cmds.append(DrawCursor(self, 0))
         return cmds
 
     def paint_effects(self, cmds):
@@ -250,46 +292,54 @@ class BlockLayout:
         else:
             self.y = self.parent.y
         if mode == "block":
-            previous = None
-            inline_buffer = []
-            run_in = None
-            for child in self.nodes[0].children:
-                if not is_block_node(child): #inline tag인 경우
-                    if run_in: #대기 중인 run-in은 인라인 흐름 맨 앞에 합류시킨다
-                        inline_buffer.append(run_in)
-                        run_in = None
-                    inline_buffer.append(child)
-                else: #block tag인 경우
-                    if inline_buffer: #inline buffer에 쌓인 inline tag를 처리
-                        next = BlockLayout(inline_buffer, self, previous)
-                        self.children.append(next)
-                        inline_buffer = []
-                        previous = next
-                    if child.tag == "h6":
-                        run_in = child
-                        continue
-                    if run_in:
-                        next = BlockLayout([run_in, child], self, previous)
-                        run_in = None
-                    else:
-                        next = BlockLayout(child, self, previous)
-                    self.children.append(next)
-                    previous = next
-            if inline_buffer: #남은 inline tag를 처리
-                next = BlockLayout(inline_buffer, self, previous)
-                self.children.append(next)
+            # 자식 목록이 그대로면 블록 객체를 다시 만들지 않는다.
+            if self.children.dirty:
+                children = []
+                previous = None
                 inline_buffer = []
-            if run_in:
-                next = BlockLayout(run_in, self, previous)
-                self.children.append(next)
                 run_in = None
+                for child in self.nodes[0].children:
+                    if not is_block_node(child): #inline tag인 경우
+                        if run_in: #대기 중인 run-in은 인라인 흐름 맨 앞에 합류시킨다
+                            inline_buffer.append(run_in)
+                            run_in = None
+                        inline_buffer.append(child)
+                    else: #block tag인 경우
+                        if inline_buffer: #inline buffer에 쌓인 inline tag를 처리
+                            next = BlockLayout(inline_buffer, self, previous)
+                            children.append(next)
+                            inline_buffer = []
+                            previous = next
+                        if child.tag == "h6":
+                            run_in = child
+                            continue
+                        if run_in:
+                            next = BlockLayout([run_in, child], self, previous)
+                            run_in = None
+                        else:
+                            next = BlockLayout(child, self, previous)
+                        children.append(next)
+                        previous = next
+                if inline_buffer: #남은 inline tag를 처리
+                    next = BlockLayout(inline_buffer, self, previous)
+                    children.append(next)
+                    inline_buffer = []
+                if run_in:
+                    next = BlockLayout(run_in, self, previous)
+                    children.append(next)
+                    run_in = None
+                self.children.set(children)
         else:
+            # 인라인 줄은 아직 재사용하지 않는다. 로컬 목록을 채운 뒤 한 번에 set한다.
+            self._open_lines = []
             self.cursor_x = 0
             self.new_line()
             self.recurse(self.nodes)
-        for child in self.children:
+            self.children.set(self._open_lines)
+            self._open_lines = None
+        for child in self.children.get():
             child.layout()
-        self.height = sum([child.height for child in self.children])
+        self.height = sum([child.height for child in self.children.get()])
 
     def recurse(self, tree):
         for node in tree:
@@ -307,7 +357,7 @@ class BlockLayout:
         w = INPUT_WIDTH_PX
         if self.cursor_x + w > self.width:
             self.new_line()
-        line = self.children[-1]
+        line = self._open_lines[-1]
         previous_word = line.children[-1] if line.children else None
         input = InputLayout(node, line, previous_word)
         line.children.append(input)
@@ -326,7 +376,7 @@ class BlockLayout:
         w = font.measureText(word)
         if self.cursor_x + w > self.width:
             self.new_line()
-        line = self.children[-1]
+        line = self._open_lines[-1]
         previous_word = line.children[-1] if line.children else None
         text = TextLayout(node, word, line, previous_word)
         line.children.append(text)
@@ -334,6 +384,17 @@ class BlockLayout:
 
     def new_line(self):
         self.cursor_x = 0
-        last_line = self.children[-1] if self.children else None
+        last_line = self._open_lines[-1] if self._open_lines else None
         new_line = LineLayout(self.nodes[0], self, last_line)
-        self.children.append(new_line)
+        self._open_lines.append(new_line)
+
+def mark_children_dirty(node):
+    # 요소의 자식이 바뀌면, 그 요소를 배치한 블록의 children을 다시 계산해야 한다.
+    obj = node.layout_object
+    if obj is None:
+        return
+    while not isinstance(obj, BlockLayout):
+        obj = obj.parent
+        if obj is None:
+            return
+    obj.children.mark()
