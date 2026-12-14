@@ -1,5 +1,7 @@
 import skia
 
+from protectedField import ProtectedField
+
 NAMED_COLORS = {
     "black": "#000000",
     "gray": "#808080",
@@ -173,6 +175,11 @@ class DrawLine(PaintCommand):
         )
         canvas.drawPath(path, paint)
 
+def DrawCursor(elt, offset):
+    # 포커스된 입력의 끝, 또는 contenteditable의 마지막 글자 뒤에 세로 커서를 그린다.
+    x = elt.x + offset
+    return DrawLine(x, elt.y, x, elt.y + elt.height, "red", 1)
+
 class Blend(VisualEffect):
     # opacity와 mix-blend-mode를 한 레이어에서 같이 적용한다.
     # 효과가 없으면 레이어를 만들지 않는다.
@@ -287,24 +294,26 @@ def absolute_to_local(display_item, rect):
     return rect
 
 def absolute_bounds_for_obj(obj):
-    rect = skia.Rect.MakeXYWH(obj.x, obj.y, obj.width, obj.height)
+    width = obj.width.get() if isinstance(obj.width, ProtectedField) else obj.width
+    rect = skia.Rect.MakeXYWH(obj.x, obj.y, width, obj.height)
     cur = getattr(obj, "node", None)
     if not hasattr(cur, "style") and getattr(obj, "nodes", None):
         nodes = obj.nodes if isinstance(obj.nodes, list) else [obj.nodes]
         cur = nodes[0] if len(nodes) == 1 else None
     while cur is not None and hasattr(cur, "style"):
         rect = map_translation(rect, parse_transform(
-            cur.style.get("transform", "")))
+            cur.style.get().get("transform", "")))
         cur = cur.parent
     return rect
 
 def paint_visual_effects(node, cmds, rect):
     # 요소 전체의 명령에 투명도, 블렌드, overflow:clip, transform을 씌운다.
-    opacity = float(node.style.get("opacity", "1.0"))
-    blend_mode = node.style.get("mix-blend-mode")
-    translation = parse_transform(node.style.get("transform", ""))
-    if node.style.get("overflow", "visible") == "clip":
-        border_radius = float(node.style.get("border-radius", "0px")[:-2])
+    style = node.style.get()
+    opacity = float(style.get("opacity", "1.0"))
+    blend_mode = style.get("mix-blend-mode")
+    translation = parse_transform(style.get("transform", ""))
+    if style.get("overflow", "visible") == "clip":
+        border_radius = float(style.get("border-radius", "0px")[:-2])
         if not blend_mode:
             blend_mode = "source-over"
         cmds.append(Blend(1.0, "destination-in", None, [

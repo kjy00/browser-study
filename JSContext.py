@@ -1,4 +1,4 @@
-from blockLayout import HTMLParser
+from blockLayout import HTMLParser, mark_children_dirty
 from cssParser import CSSParser, tree_to_list
 import dukpy
 import threading
@@ -62,11 +62,13 @@ class JSContext:
         elt.children = new_nodes
         for child in elt.children:
             child.parent = elt
+        mark_children_dirty(elt)
         self.tab.set_needs_render()
     def style_set(self, handle, s):
         # 다음 프레임의 render가 style 속성을 다시 읽어 투명도 같은 값을 반영한다.
         elt = self.handle_to_node[handle]
         elt.attributes["style"] = s
+        elt.style.mark()
         self.tab.set_needs_render()
     def dispatch_settimeout(self, handle):
         if self.discarded: return
