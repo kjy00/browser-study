@@ -2,6 +2,7 @@ import skia
 
 from draw import DrawCursor, DrawRRect, paint_visual_effects
 from fonts import get_font
+from protectedField import ProtectedField
 from inputLayout import INPUT_WIDTH_PX, InputLayout
 from lineLayout import LineLayout
 from textLayout import TextLayout
@@ -24,24 +25,6 @@ BLOCK_ELEMENTS = [
 
 def is_block_node(node):
     return isinstance(node, Element) and node.tag in BLOCK_ELEMENTS
-
-class ProtectedField:
-    # 필드 값과, 그 값이 아직 못 쓰는지 표시를 같이 둔다.
-    def __init__(self):
-        self.value = None
-        self.dirty = True
-
-    def mark(self):
-        if self.dirty: return
-        self.dirty = True
-
-    def get(self):
-        assert not self.dirty
-        return self.value
-
-    def set(self, value):
-        self.value = value
-        self.dirty = False
 
 def layout_children(layout_object):
     children = layout_object.children
@@ -226,6 +209,7 @@ class BlockLayout:
         self.previous = previous
         # 자식 레이아웃 목록. 요소의 자식이 바뀌면 mark되고, set으로 다시 채운다.
         self.children = ProtectedField()
+        self.zoom = ProtectedField()
         self.width = None
         self.height = None
         self.x = None
@@ -284,6 +268,7 @@ class BlockLayout:
             return "block"
 
     def layout(self):
+        self.zoom.copy(self.parent.zoom)
         mode = self.layout_mode()
         self.x = self.parent.x
         self.width = self.parent.width
@@ -330,7 +315,7 @@ class BlockLayout:
                     run_in = None
                 self.children.set(children)
         else:
-            # 인라인 줄은 아직 재사용하지 않는다. 로컬 목록을 채운 뒤 한 번에 set한다.
+            # 줄 만들기를 건너뛰려면 줌 같은 의존성이 먼저 기록되어야 한다. 지금은 매번 다시 만든다.
             self._open_lines = []
             self.cursor_x = 0
             self.new_line()
@@ -354,7 +339,8 @@ class BlockLayout:
                 self.recurse(node.children)
 
     def input(self, node):
-        w = INPUT_WIDTH_PX
+        zoom = self.zoom.read(notify=self.children)
+        w = INPUT_WIDTH_PX * zoom
         if self.cursor_x + w > self.width:
             self.new_line()
         line = self._open_lines[-1]
@@ -364,14 +350,15 @@ class BlockLayout:
 
         weight = node.style["font-weight"]
         style = node.style["font-style"]
-        size = float(node.style["font-size"][:-2]) * 0.75
+        size = float(node.style["font-size"][:-2]) * 0.75 * zoom
         font = get_font(size, weight, style)
         self.cursor_x += w + font.measureText(" ")
 
     def word(self, node, word):
+        zoom = self.zoom.read(notify=self.children)
         weight = node.style["font-weight"]
         style = node.style["font-style"]
-        size = float(node.style["font-size"][:-2]) * 0.75
+        size = float(node.style["font-size"][:-2]) * 0.75 * zoom
         font = get_font(size, weight, style)
         w = font.measureText(word)
         if self.cursor_x + w > self.width:

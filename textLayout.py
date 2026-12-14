@@ -1,3 +1,4 @@
+from protectedField import ProtectedField
 from draw import DrawText
 from fonts import get_font, linespace
 
@@ -8,11 +9,14 @@ class TextLayout:
         self.parent = parent
         self.previous = previous
         self.children = []
+        self.zoom = ProtectedField()
         node.layout_object = self
     def layout(self):
+        self.zoom.copy(self.parent.zoom)
+        zoom = self.zoom.get()
         weight = self.node.style["font-weight"]
         style = self.node.style["font-style"]
-        size = float(self.node.style["font-size"][:-2]) * 0.75
+        size = float(self.node.style["font-size"][:-2]) * 0.75 * zoom
         self.font = get_font(size, weight, style)
         self.width = self.font.measureText(self.word)
         if self.previous:

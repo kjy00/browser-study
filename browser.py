@@ -779,6 +779,7 @@ class Tab:
         self.needs_layout = False
         self.needs_paint = False
         self.composited_updates = []
+        self.zoom = 1
         self.task_runner = TaskRunner(self)
         self.task_runner.start_thread()
 
@@ -985,7 +986,7 @@ class Tab:
             if self.needs_layout:
                 if self.document is None:
                     self.document = DocumentLayout(self.nodes, self.width)
-                self.document.layout(self.width)
+                self.document.layout(self.width, self.zoom)
                 self.needs_paint = True
                 self.needs_layout = False
             if self.needs_paint:

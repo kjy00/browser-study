@@ -1,5 +1,6 @@
 import skia
 
+from protectedField import ProtectedField
 from draw import DrawCursor, DrawRRect, DrawText, paint_visual_effects
 from fonts import get_font, linespace
 
@@ -11,15 +12,18 @@ class InputLayout:
         self.parent = parent
         self.previous = previous
         self.children = []
+        self.zoom = ProtectedField()
         self.width = INPUT_WIDTH_PX
         node.layout_object = self
 
     def layout(self):
+        self.zoom.copy(self.parent.zoom)
+        zoom = self.zoom.get()
         weight = self.node.style["font-weight"]
         style = self.node.style["font-style"]
-        size = float(self.node.style["font-size"][:-2]) * 0.75
+        size = float(self.node.style["font-size"][:-2]) * 0.75 * zoom
         self.font = get_font(size, weight, style)
-        self.width = INPUT_WIDTH_PX
+        self.width = INPUT_WIDTH_PX * zoom
         if self.previous:
             space = self.previous.font.measureText(" ")
             self.x = self.previous.x + space + self.previous.width
