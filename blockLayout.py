@@ -211,16 +211,18 @@ class BlockLayout:
         self.children = ProtectedField()
         self.zoom = ProtectedField()
         self.width = ProtectedField()
+        self.x = ProtectedField()
+        self.y = ProtectedField()
+        self.height = ProtectedField()
         self.temp_children = None
-        self.height = None
-        self.x = None
-        self.y = None
         for node in self.nodes:
             node.layout_object = self
 
     def self_rect(self):
-        return skia.Rect.MakeLTRB(self.x, self.y,
-            self.x + self.width.get(), self.y + self.height)
+        x = self.x.get()
+        y = self.y.get()
+        return skia.Rect.MakeLTRB(x, y,
+            x + self.width.get(), y + self.height.get())
 
     def paint(self):
         assert not self.children.dirty
@@ -273,11 +275,13 @@ class BlockLayout:
         self.zoom.copy(self.parent.zoom)
         self.width.copy(self.parent.width)
         mode = self.layout_mode()
-        self.x = self.parent.x
+        self.x.copy(self.parent.x)
         if self.previous:
-            self.y = self.previous.y + self.previous.height
+            prev_y = self.previous.y.read(notify=self.y)
+            prev_height = self.previous.height.read(notify=self.y)
+            self.y.set(prev_y + prev_height)
         else:
-            self.y = self.parent.y
+            self.y.copy(self.parent.y)
         if mode == "block":
             # 자식 목록이 그대로면 블록 객체를 다시 만들지 않는다.
             if self.children.dirty:
@@ -327,7 +331,13 @@ class BlockLayout:
                 self.temp_children = None
         for child in self.children.get():
             child.layout()
-        self.height = sum([child.height for child in self.children.get()])
+        # 높이는 자식 높이를 더한 값이다. 자식 목록이나 자식 높이가 바뀌면 다시 계산한다.
+        children = self.children.read(notify=self.height)
+        new_height = sum([
+            child.height.read(notify=self.height)
+            for child in children
+        ])
+        self.height.set(new_height)
 
     def recurse(self, tree):
         for node in tree:

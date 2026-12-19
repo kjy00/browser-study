@@ -787,14 +787,14 @@ class Tab:
     def doc_height(self):
         if self.document is None:
             return 0
-        return self.document.height + 2 * VSTEP
+        return self.document.height.get() + 2 * VSTEP
 
     @property
     def max_scroll(self):
         return max(0, self.doc_height - self.tab_height)
 
     def clamp_scroll(self, scroll):
-        height = math.ceil(self.document.height + 2 * VSTEP)
+        height = math.ceil(self.document.height.get() + 2 * VSTEP)
         maxscroll = height - self.tab_height
         return max(0, min(scroll, maxscroll))
 
@@ -829,7 +829,7 @@ class Tab:
             y += self.scroll
             loc_rect = skia.Rect.MakeXYWH(x, y, 1, 1)
             objs = [obj for obj in tree_to_list(self.document, [])
-                if obj.x is not None and absolute_bounds_for_obj(obj).intersects(loc_rect)]
+                if not obj.x.dirty and absolute_bounds_for_obj(obj).intersects(loc_rect)]
             if not objs:
                 return
             elt = objs[-1].node
@@ -957,7 +957,7 @@ class Tab:
         self.render()
         if self.document is None:
             return
-        document_height = math.ceil(self.document.height + 2 * VSTEP)
+        document_height = math.ceil(self.document.height.get() + 2 * VSTEP)
         commit_scroll = None
         if self.scroll_changed_in_tab:
             commit_scroll = self.scroll

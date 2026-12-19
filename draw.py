@@ -177,8 +177,9 @@ class DrawLine(PaintCommand):
 
 def DrawCursor(elt, offset):
     # 포커스된 입력의 끝, 또는 contenteditable의 마지막 글자 뒤에 세로 커서를 그린다.
-    x = elt.x + offset
-    return DrawLine(x, elt.y, x, elt.y + elt.height, "red", 1)
+    x = elt.x.get() + offset
+    y = elt.y.get()
+    return DrawLine(x, y, x, y + elt.height.get(), "red", 1)
 
 class Blend(VisualEffect):
     # opacity와 mix-blend-mode를 한 레이어에서 같이 적용한다.
@@ -293,9 +294,12 @@ def absolute_to_local(display_item, rect):
         rect = parent.unmap(rect)
     return rect
 
+def _field(value):
+    return value.get() if isinstance(value, ProtectedField) else value
+
 def absolute_bounds_for_obj(obj):
-    width = obj.width.get() if isinstance(obj.width, ProtectedField) else obj.width
-    rect = skia.Rect.MakeXYWH(obj.x, obj.y, width, obj.height)
+    rect = skia.Rect.MakeXYWH(
+        _field(obj.x), _field(obj.y), _field(obj.width), _field(obj.height))
     cur = getattr(obj, "node", None)
     if not hasattr(cur, "style") and getattr(obj, "nodes", None):
         nodes = obj.nodes if isinstance(obj.nodes, list) else [obj.nodes]
