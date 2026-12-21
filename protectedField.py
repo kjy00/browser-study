@@ -15,7 +15,9 @@ class ProtectedField:
         return self.value
 
     def set(self, value):
-        self.notify()
+        # 값이 그대로면 이 값을 읽던 필드들은 다시 계산할 필요가 없다.
+        if value != self.value:
+            self.notify()
         self.value = value
         self.dirty = False
 
