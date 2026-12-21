@@ -1,6 +1,7 @@
 import skia
 
-from draw import DrawLine, DrawRRect, DrawText, paint_visual_effects
+from protectedField import ProtectedField
+from draw import DrawCursor, DrawRRect, DrawText, paint_visual_effects
 from fonts import get_font, linespace
 
 
@@ -11,33 +12,54 @@ class InputLayout:
         self.parent = parent
         self.previous = previous
         self.children = []
-        self.width = INPUT_WIDTH_PX
+        self.zoom = ProtectedField()
+        self.x = ProtectedField()
+        self.y = ProtectedField()
+        self.width = ProtectedField()
+        self.height = ProtectedField()
+        self.font = ProtectedField()
+        self.ascent = ProtectedField()
+        self.descent = ProtectedField()
+        node.layout_object = self
 
     def layout(self):
-        weight = self.node.style["font-weight"]
-        style = self.node.style["font-style"]
-        size = float(self.node.style["font-size"][:-2]) * 0.75
-        self.font = get_font(size, weight, style)
-        self.width = INPUT_WIDTH_PX
+        self.zoom.copy(self.parent.zoom)
+        zoom = self.zoom.read(notify=self.font)
+        node_style = self.node.style.read(notify=self.font)
+        weight = node_style["font-weight"]
+        style = node_style["font-style"]
+        size = float(node_style["font-size"][:-2]) * 0.75 * zoom
+        self.font.set(get_font(size, weight, style))
         if self.previous:
-            space = self.previous.font.measureText(" ")
-            self.x = self.previous.x + space + self.previous.width
+            prev_x = self.previous.x.read(notify=self.x)
+            prev_font = self.previous.font.read(notify=self.x)
+            prev_width = self.previous.width.read(notify=self.x)
+            self.x.set(prev_x + prev_font.measureText(" ") + prev_width)
         else:
-            self.x = self.parent.x
-        self.height = linespace(self.font)
+            self.x.copy(self.parent.x)
+        zoom = self.zoom.read(notify=self.width)
+        self.width.set(INPUT_WIDTH_PX * zoom)
+        font = self.font.read(notify=self.height)
+        self.height.set(linespace(font))
+        height = self.height.read(notify=self.ascent)
+        self.ascent.set(-height)
+        self.descent.set(0)
 
     def self_rect(self):
+        x = self.x.get()
+        y = self.y.get()
         return skia.Rect.MakeLTRB(
-            self.x, self.y, self.x + self.width, self.y + self.height)
+            x, y, x + self.width.get(), y + self.height.get())
 
     def should_paint(self):
         return True
 
     def paint(self):
         cmds = []
-        bgcolor = self.node.style.get("background-color", "transparent")
+        node_style = self.node.style.get()
+        bgcolor = node_style.get("background-color", "transparent")
         if bgcolor != "transparent":
-            radius = float(self.node.style.get("border-radius", "0px")[:-2])
+            radius = float(node_style.get("border-radius", "0px")[:-2])
             cmds.append(DrawRRect(self.self_rect(), radius, bgcolor))
         if self.node.tag == "input":
             text = self.node.attributes.get("value", "")
@@ -48,11 +70,11 @@ class InputLayout:
             else:
                 print("Ignoring HTML contents inside button")
                 text = ""
-        color = self.node.style["color"]
-        cmds.append(DrawText(self.x, self.y, text, self.font, color))
-        if self.node.is_focused:
-            cx = self.x + self.font.measureText(text)
-            cmds.append(DrawLine(self.x, self.y, cx, self.y, "black", 1))
+        color = self.node.style.get()["color"]
+        font = self.font.get()
+        cmds.append(DrawText(self.x.get(), self.y.get(), text, font, color))
+        if self.node.is_focused and self.node.tag == "input":
+            cmds.append(DrawCursor(self, font.measureText(text)))
         return cmds
 
     def paint_effects(self, cmds):

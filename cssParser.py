@@ -1,4 +1,4 @@
-from blockLayout import Element
+from blockLayout import Element, ProtectedField
 
 INHERITED_PROPERTIES = {
     "font-size": "16px",
@@ -9,43 +9,50 @@ INHERITED_PROPERTIES = {
 
 def tree_to_list(tree, list):
     list.append(tree)
-    for child in tree.children:
+    children = tree.children
+    if isinstance(children, ProtectedField):
+        children = children.get()
+    for child in children:
         tree_to_list(child, list)
     return list
 
 # HTML 트리를 재귀로 돌면서 style 속성을 파싱 후 딕셔너리 형태로 저장
 def style(node, rules, tab):
-    old_style = node.style
-    node.style = {}
-    for property, default_value in INHERITED_PROPERTIES.items():
-        if node.parent:
-            node.style[property] = node.parent.style[property]
-        else:
-            node.style[property] = default_value
-    for selector, body in rules:
-        if not selector.matches(node): continue
-        for property, value in body.items():
-            node.style[property] = value
-    if isinstance(node, Element) and "style" in node.attributes:
-        pairs = CSSParser(node.attributes["style"]).body()
-        for property, value in pairs.items():
-            node.style[property] = value
-    if node.style["font-size"].endswith("%"):
-        if node.parent:
-            parent_font_size = node.parent.style["font-size"]
-        else:
-            parent_font_size = INHERITED_PROPERTIES["font-size"]
-        node_pct = float(node.style["font-size"][:-1]) / 100
-        parent_px = float(parent_font_size[:-2])
-        node.style["font-size"] = str(node_pct * parent_px) + "px"
-    if old_style:
-        transitions = diff_styles(old_style, node.style)
-        for property, (old_value, new_value, num_frames) in transitions.items():
-            if property == "opacity":
-                tab.set_needs_render()
-                animation = NumericAnimation(old_value, new_value, num_frames)
-                node.animations[property] = animation
-                node.style[property] = animation.animate()
+    # 스타일이 그대로면 이 노드는 건너뛴다. 자식은 따로 더러워졌을 수 있어서 계속 내려간다.
+    if node.style.dirty:
+        old_style = node.style.value
+        new_style = {}
+        for property, default_value in INHERITED_PROPERTIES.items():
+            if node.parent:
+                parent_style = node.parent.style.read(notify=node.style)
+                new_style[property] = parent_style[property]
+            else:
+                new_style[property] = default_value
+        for selector, body in rules:
+            if not selector.matches(node): continue
+            for property, value in body.items():
+                new_style[property] = value
+        if isinstance(node, Element) and "style" in node.attributes:
+            pairs = CSSParser(node.attributes["style"]).body()
+            for property, value in pairs.items():
+                new_style[property] = value
+        if new_style["font-size"].endswith("%"):
+            if node.parent:
+                parent_font_size = node.parent.style.read(notify=node.style)["font-size"]
+            else:
+                parent_font_size = INHERITED_PROPERTIES["font-size"]
+            node_pct = float(new_style["font-size"][:-1]) / 100
+            parent_px = float(parent_font_size[:-2])
+            new_style["font-size"] = str(node_pct * parent_px) + "px"
+        if old_style:
+            transitions = diff_styles(old_style, new_style)
+            for property, (old_value, new_value, num_frames) in transitions.items():
+                if property == "opacity":
+                    tab.set_needs_render()
+                    animation = NumericAnimation(old_value, new_value, num_frames)
+                    node.animations[property] = animation
+                    new_style[property] = animation.animate()
+        node.style.set(new_style)
     for child in node.children:
         style(child, rules, tab)
 

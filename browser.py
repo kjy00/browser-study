@@ -20,7 +20,14 @@ from constants import (
 from chrome import NEW_TAB_URL, Chrome
 from cssParser import CSSParser, cascade_priority, style, tree_to_list
 from documentLayout import DocumentLayout
-from blockLayout import Element, HTMLParser, Text, paint_tree, print_tree
+from blockLayout import (
+    Element,
+    HTMLParser,
+    Text,
+    mark_children_dirty,
+    paint_tree,
+    print_tree,
+)
 from draw import (
     SHOW_COMPOSITED_LAYER_BORDERS,
     Blend,
@@ -772,6 +779,7 @@ class Tab:
         self.needs_layout = False
         self.needs_paint = False
         self.composited_updates = []
+        self.zoom = 1
         self.task_runner = TaskRunner(self)
         self.task_runner.start_thread()
 
@@ -779,14 +787,14 @@ class Tab:
     def doc_height(self):
         if self.document is None:
             return 0
-        return self.document.height + 2 * VSTEP
+        return self.document.height.get() + 2 * VSTEP
 
     @property
     def max_scroll(self):
         return max(0, self.doc_height - self.tab_height)
 
     def clamp_scroll(self, scroll):
-        height = math.ceil(self.document.height + 2 * VSTEP)
+        height = math.ceil(self.document.height.get() + 2 * VSTEP)
         maxscroll = height - self.tab_height
         return max(0, min(scroll, maxscroll))
 
@@ -813,37 +821,48 @@ class Tab:
 
     def click(self, x, y):
         self.render()
-        self.focus = None
-        y += self.scroll
-        loc_rect = skia.Rect.MakeXYWH(x, y, 1, 1)
-        objs = [obj for obj in tree_to_list(self.document, [])
-            if obj.x is not None and absolute_bounds_for_obj(obj).intersects(loc_rect)]
-        if not objs:
-            return
-        elt = objs[-1].node
-        while elt:
-            if isinstance(elt, Text):
-                pass
-            elif elt.tag == "a" and "href" in elt.attributes:
-                if self.js.dispatch_event("click", elt): return
-                url = self.url.resolve(elt.attributes["href"])
-                return self.load(url)
-            elif elt.tag == "input" :
-                if self.js.dispatch_event("click", elt): return
-                if self.focus:
-                    self.focus.is_focused = False
-                self.focus = elt
-                elt.is_focused = True
-                elt.attributes["value"] = ""
-                self.set_needs_render()
+        blurred = self.focus
+        if self.focus:
+            self.focus.is_focused = False
+            self.focus = None
+        try:
+            y += self.scroll
+            loc_rect = skia.Rect.MakeXYWH(x, y, 1, 1)
+            objs = [obj for obj in tree_to_list(self.document, [])
+                if not obj.x.dirty and absolute_bounds_for_obj(obj).intersects(loc_rect)]
+            if not objs:
                 return
-            elif elt.tag == "button":
-                if self.js.dispatch_event("click", elt): return
-                while elt:
-                    if elt.tag == "form" and "action" in elt.attributes:
-                        return self.submit_form(elt)
-                    elt = elt.parent
-            elt = elt.parent
+            elt = objs[-1].node
+            while elt:
+                if isinstance(elt, Text):
+                    pass
+                elif elt.tag == "a" and "href" in elt.attributes:
+                    if self.js.dispatch_event("click", elt): return
+                    url = self.url.resolve(elt.attributes["href"])
+                    return self.load(url)
+                elif elt.tag == "input" :
+                    if self.js.dispatch_event("click", elt): return
+                    self.focus = elt
+                    elt.is_focused = True
+                    elt.attributes["value"] = ""
+                    self.set_needs_render()
+                    return
+                elif "contenteditable" in elt.attributes:
+                    if self.js.dispatch_event("click", elt): return
+                    self.focus = elt
+                    elt.is_focused = True
+                    self.set_needs_render()
+                    return
+                elif elt.tag == "button":
+                    if self.js.dispatch_event("click", elt): return
+                    while elt:
+                        if elt.tag == "form" and "action" in elt.attributes:
+                            return self.submit_form(elt)
+                        elt = elt.parent
+                elt = elt.parent
+        finally:
+            if blurred and self.focus is None:
+                self.set_needs_render()
 
     def go_back(self):
         if len(self.history) > 1:
@@ -913,6 +932,7 @@ class Tab:
         for style_node in style_nodes:
             css = "".join( child.text for child in style_node.children if isinstance(child, Text))
             self.rules.extend(CSSParser(css).parse())
+        self.document = DocumentLayout(self.nodes, self.width)
         self.set_needs_render()
 
     def allowed_request(self, url):
@@ -930,14 +950,14 @@ class Tab:
                 for (property_name, animation) in node.animations.items():
                     value = animation.animate()
                     if value:
-                        node.style[property_name] = value
+                        node.style.get()[property_name] = value
                         self.composited_updates.append(node)
                         self.set_needs_paint()
         needs_composite = self.needs_style or self.needs_layout
         self.render()
         if self.document is None:
             return
-        document_height = math.ceil(self.document.height + 2 * VSTEP)
+        document_height = math.ceil(self.document.height.get() + 2 * VSTEP)
         commit_scroll = None
         if self.scroll_changed_in_tab:
             commit_scroll = self.scroll
@@ -964,8 +984,9 @@ class Tab:
                 self.needs_layout = True
                 self.needs_style = False
             if self.needs_layout:
-                self.document = DocumentLayout(self.nodes, width=self.width)
-                self.document.layout()
+                if self.document is None:
+                    self.document = DocumentLayout(self.nodes, self.width)
+                self.document.layout(self.width, self.zoom)
                 self.needs_paint = True
                 self.needs_layout = False
             if self.needs_paint:
@@ -998,10 +1019,25 @@ class Tab:
         DrawRect(skia.Rect.MakeLTRB(pos_x1, pos_y1, pos_x2, pos_y2), "blue").execute(canvas)
 
     def keypress(self, char):
-        if self.focus:
-            if self.js.dispatch_event("keydown", self.focus): return
-            self.focus.attributes["value"] += char
+        if not self.focus:
+            return
+        if self.js.dispatch_event("keydown", self.focus): return
+        if "contenteditable" in self.focus.attributes:
+            text_nodes = [
+                t for t in tree_to_list(self.focus, [])
+                if isinstance(t, Text)
+            ]
+            if text_nodes:
+                last_text = text_nodes[-1]
+            else:
+                last_text = Text("", self.focus)
+                self.focus.children.append(last_text)
+            last_text.text += char
+            mark_children_dirty(self.focus)
             self.set_needs_render()
+            return
+        self.focus.attributes["value"] += char
+        self.set_needs_render()
 
     def submit_form(self, elt):
         if self.js.dispatch_event("submit", elt): return
